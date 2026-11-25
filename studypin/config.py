@@ -1,0 +1,141 @@
+"""경로와 설정(config.json) 관리."""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+from pathlib import Path
+
+APP_NAME = "StudyPin"
+APP_VERSION = "0.1.0"
+
+# 앱 코드가 있는 폴더 (StudyPin/)
+BASE_DIR = Path(__file__).resolve().parent.parent
+WEB_DIR = BASE_DIR / "web"
+
+
+def _data_dir() -> Path:
+    env = os.environ.get("STUDYPIN_DATA")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".studypin"
+
+
+# 핀, 대화, 진도, 설정이 저장되는 폴더 (사용자 홈의 .studypin)
+DATA_DIR = _data_dir()
+CONFIG_PATH = DATA_DIR / "config.json"
+DB_PATH = DATA_DIR / "studypin.db"
+WORK_DIR = DATA_DIR / "claude_work"
+PIN_IMG_DIR = WORK_DIR / "pin_images"
+LOG_PATH = DATA_DIR / "studypin.log"
+
+# API 키 방식에서 고를 수 있는 모델 (직접 입력도 가능)
+API_MODELS = ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
+# Claude Code 방식에서 고를 수 있는 모델 별칭 ("" = Claude Code 기본값)
+CLAUDE_MODELS = ["", "sonnet", "opus", "haiku"]
+
+DEFAULTS: dict = {
+    "library_dir": "",
+    "backend": "claude_code",  # "claude_code" | "api"
+    "claude_path": "",
+    "claude_model": "",
+    "api_key": "",
+    "api_model": API_MODELS[0],
+    "custom_instructions": "",
+    "split": 0.8,  # 화면에서 PDF가 차지하는 비율
+    "fit_mode": "page",  # "page"(쪽 맞춤) | "width"(폭 맞춤)
+    "panel_hidden": False,
+}
+
+log = logging.getLogger("studypin.config")
+_lock = threading.RLock()
+_settings: dict | None = None
+
+
+def ensure_dirs() -> None:
+    for d in (DATA_DIR, WORK_DIR, PIN_IMG_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+
+def _validate(data: dict) -> dict:
+    out = dict(DEFAULTS)
+    for key, default in DEFAULTS.items():
+        value = data.get(key, default)
+        if isinstance(default, bool):
+            value = bool(value)
+        elif isinstance(default, float):
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                value = default
+        elif isinstance(default, str):
+            value = value.strip() if isinstance(value, str) else default
+        out[key] = value
+    if out["backend"] not in ("claude_code", "api"):
+        out["backend"] = "claude_code"
+    out["split"] = min(0.92, max(0.5, out["split"]))
+    if out["fit_mode"] not in ("page", "width"):
+        out["fit_mode"] = "page"
+    out["custom_instructions"] = out["custom_instructions"][:2000]
+    if not out["api_model"]:
+        out["api_model"] = API_MODELS[0]
+    return out
+
+
+def _load() -> dict:
+    data: dict = {}
+    try:
+        with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            data = saved
+    except FileNotFoundError:
+        pass
+    except Exception:  # 깨진 설정 파일은 기본값으로 시작
+        log.exception("설정 파일을 읽지 못했어요")
+    return _validate(data)
+
+
+def _save(data: dict) -> None:
+    ensure_dirs()
+    tmp = CONFIG_PATH.with_suffix(".json.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CONFIG_PATH)
+
+
+def get() -> dict:
+    global _settings
+    with _lock:
+        if _settings is None:
+            _settings = _load()
+        return dict(_settings)
+
+
+def update(changes: dict) -> dict:
+    global _settings
+    with _lock:
+        current = get()
+        for key, value in changes.items():
+            if key in DEFAULTS:
+                current[key] = value
+        current = _validate(current)
+        _save(current)
+        _settings = current
+        return dict(current)
+
+
+def public(data: dict) -> dict:
+    """화면으로 보낼 설정. API 키 원문은 보내지 않아요."""
+    out = {k: v for k, v in data.items() if k != "api_key"}
+    key = data.get("api_key") or ""
+    out["api_key_set"] = bool(key)
+    out["api_key_hint"] = ("…" + key[-4:]) if len(key) >= 8 else ""
+    return out
+
+
+def suggested_library_dir() -> str:
+    docs = Path.home() / "Documents"
+    base = docs if docs.is_dir() else Path.home()
+    return str(base / "StudyPin")

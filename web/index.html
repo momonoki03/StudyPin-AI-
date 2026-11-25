@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>StudyPin</title>
+  <link rel="icon" href="/static/studypin.ico" sizes="any">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- 처음 실행: PDF 폴더 정하기 -->
+  <section id="view-setup" class="view hidden">
+    <div class="setup-card">
+      <img class="setup-logo" src="/static/icon.svg" alt="">
+      <h1>StudyPin</h1>
+      <p class="setup-sub">교안 PDF의 궁금한 곳에 핀을 찍고 바로 질문하는 공부 노트</p>
+      <label class="field-label" for="setup-path">공부할 PDF를 넣어 둘 폴더</label>
+      <div class="field-row">
+        <input id="setup-path" class="input" spellcheck="false" autocomplete="off">
+        <button id="setup-browse" class="btn">찾아보기</button>
+      </div>
+      <p class="hint">이 폴더(하위 폴더 포함)에 넣은 PDF가 자동으로 목록에 나타나요. 폴더가 없으면 새로 만들어요.</p>
+      <button id="setup-go" class="btn primary wide">시작하기</button>
+      <p class="setup-error" id="setup-error"></p>
+    </div>
+  </section>
+
+  <!-- 서재: 폴더 안의 PDF 목록 -->
+  <section id="view-library" class="view hidden">
+    <header class="topbar">
+      <div class="brand"><img src="/static/icon.svg" alt=""><span>StudyPin</span></div>
+      <button class="lib-path" id="lib-path" title="탐색기에서 폴더 열기"></button>
+      <div class="spacer"></div>
+      <label class="search">
+        <span class="i" data-icon="search"></span>
+        <input id="lib-search" placeholder="교안 검색" autocomplete="off" spellcheck="false">
+      </label>
+      <button class="icon-btn" id="lib-refresh" title="새로고침" data-icon="refresh"></button>
+      <button class="icon-btn" id="lib-settings" title="설정" data-icon="settings"></button>
+    </header>
+    <main class="lib-main" id="lib-main"></main>
+  </section>
+
+  <!-- 읽기 화면: 왼쪽 PDF, 오른쪽 대화창 -->
+  <section id="view-reader" class="view hidden">
+    <div id="reader-left">
+      <header class="reader-bar">
+        <button class="icon-btn" id="rd-back" title="목록으로 (Esc)" data-icon="back"></button>
+        <div class="rd-title" id="rd-title"></div>
+        <div class="rd-nav">
+          <button class="icon-btn" id="rd-prev" title="이전 페이지 (←)" data-icon="chevLeft"></button>
+          <div class="rd-pageno">
+            <input id="rd-page-input" inputmode="numeric" autocomplete="off" aria-label="페이지 번호">
+            <span>/</span><span id="rd-page-total">0</span>
+          </div>
+          <button class="icon-btn" id="rd-next" title="다음 페이지 (→)" data-icon="chevRight"></button>
+        </div>
+        <div class="rd-tools">
+          <button class="icon-btn" id="rd-fit" title="쪽 맞춤 / 폭 맞춤"></button>
+          <button class="icon-btn" id="rd-full" title="전체 화면 (F11)" data-icon="expand"></button>
+          <button class="icon-btn" id="rd-panel" title="대화창 숨기기/보이기" data-icon="panel"></button>
+          <button class="icon-btn" id="rd-settings" title="설정" data-icon="settings"></button>
+        </div>
+      </header>
+      <div class="rd-progress"><div id="rd-progress-bar"></div></div>
+      <div id="stage" class="fit-page">
+        <div id="page-wrap">
+          <img id="page-img" alt="" draggable="false">
+          <div id="pin-layer"></div>
+        </div>
+        <button class="edge-nav left" id="edge-prev" title="이전 페이지" data-icon="chevLeft"></button>
+        <button class="edge-nav right" id="edge-next" title="다음 페이지" data-icon="chevRight"></button>
+      </div>
+    </div>
+    <div id="divider" title="끌어서 크기 조절"></div>
+    <aside id="panel"></aside>
+  </section>
+
+  <!-- 핀을 찍으면 뜨는 질문 창 -->
+  <div id="composer" class="composer hidden" role="dialog" aria-label="핀 질문">
+    <div class="composer-head">페이지 <span id="cmp-page"></span></div>
+    <div class="crop" id="cmp-crop"><span class="crop-dot"></span></div>
+    <textarea id="cmp-text" rows="3" placeholder="무엇이 궁금한가요?&#10;Enter 보내기 · Shift+Enter 줄바꿈"></textarea>
+    <div class="composer-foot">
+      <button class="btn ghost" id="cmp-cancel">취소</button>
+      <span class="spacer"></span>
+      <button class="send-btn" id="cmp-send" title="보내기" data-icon="arrowUp"></button>
+    </div>
+  </div>
+
+  <div id="modal-root"></div>
+  <div id="toast-root"></div>
+
+  <script src="/static/markdown.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
