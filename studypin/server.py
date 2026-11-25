@@ -41,11 +41,7 @@ def route(method: str, pattern: str):
     return deco
 
 
-class ApiError(Exception):
-    def __init__(self, status: int, message: str):
-        super().__init__(message)
-        self.status = status
-        self.message = message
+ApiError = library.ApiError  # 화면에 보여 줄 오류 (library.py에서 함께 써요)
 
 
 STATIC_TYPES = {
@@ -121,7 +117,8 @@ class Handler(BaseHTTPRequestHandler):
             token = self.headers.get("X-StudyPin-Token") or (self.q.get("t") or [""])[0]
             if not hmac.compare_digest(token.encode(), TOKEN.encode()):
                 return self.json({"error": "unauthorized"}, 401)
-            body = self._body() if method == "POST" else {}
+            # 업로드는 본문이 PDF 바이트라서 JSON으로 읽지 않고 라우트에서 직접 읽어요
+            body = self._body() if method == "POST" and path != "/api/upload" else {}
             for m, rx, fn in _ROUTES:
                 if m != method:
                     continue
@@ -192,6 +189,7 @@ def _pin_out(p: dict) -> dict:
         "status": p["status"], "title": p.get("title") or "",
         "msg_count": p.get("msg_count") or 0,
         "answered": p.get("last_role") == "assistant",
+        "answer_count": p.get("answer_count") or 0,
         "running": bool(job), "job_id": job.id if job else None,
         "updated_at": p.get("updated_at"),
     }
@@ -241,6 +239,42 @@ def _choose_folder(initial: str) -> str | None:
         raise ApiError(501, "폴더 선택 창을 열 수 없어요. 경로를 직접 붙여넣어 주세요.")
     path = out.stdout.decode("utf-8", "replace").strip()
     return path or None
+
+
+def _choose_pdfs() -> list[str]:
+    """PDF 파일 선택 창 (여러 개 선택 가능). 경로만 돌려주고 복사는 하지 않아요."""
+    downloads = Path.home() / "Downloads"
+    initial = str(downloads) if downloads.is_dir() else ""
+    if WINDOW is not None:
+        import webview  # type: ignore
+
+        kind = getattr(getattr(webview, "FileDialog", None), "OPEN", None) or webview.OPEN_DIALOG
+        try:
+            result = WINDOW.create_file_dialog(kind, directory=initial, allow_multiple=True,
+                                               file_types=("PDF 파일 (*.pdf)",))
+        except ValueError:  # 오래된 pywebview가 한글 설명을 못 읽을 때
+            result = WINDOW.create_file_dialog(kind, directory=initial, allow_multiple=True,
+                                               file_types=("PDF files (*.pdf)",))
+        if not result:
+            return []
+        return [str(p) for p in result] if isinstance(result, (list, tuple)) else [str(result)]
+    # 브라우저 창 모드: tkinter 대화상자를 별도 프로세스로 띄워요
+    script = (
+        "import sys, tkinter as tk\n"
+        "from tkinter import filedialog\n"
+        "r = tk.Tk(); r.withdraw()\n"
+        "try:\n    r.attributes('-topmost', True)\nexcept Exception:\n    pass\n"
+        "ps = filedialog.askopenfilenames(initialdir=sys.argv[1] or None, title='추가할 PDF 선택',\n"
+        "                                 filetypes=[('PDF', '*.pdf')])\n"
+        "sys.stdout.buffer.write('\\n'.join(ps or ()).encode('utf-8'))\n"
+    )
+    kwargs: dict = dict(capture_output=True, timeout=900)
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    out = subprocess.run([sys.executable, "-c", script, initial], **kwargs)
+    if out.returncode != 0:
+        raise ApiError(501, "파일 선택 창을 열 수 없어요. 교안 목록에 PDF를 끌어다 놓아 주세요.")
+    return [line.strip() for line in out.stdout.decode("utf-8", "replace").splitlines() if line.strip()]
 
 
 # ------------------------------------------------------------------ 라우트
@@ -301,6 +335,8 @@ def r_choose_folder(h, body):
 def r_open_folder(h, body):
     which = body.get("which") or "library"
     path = str(config.DATA_DIR) if which == "data" else config.get().get("library_dir")
+    if which == "library" and body.get("sub"):  # 교안 폴더 안의 하위 폴더 (서재 밖은 거부)
+        path = str(library.safe_join(library.root_dir(), str(body["sub"])))
     if not path or not Path(path).is_dir():
         raise ApiError(404, "폴더를 찾을 수 없어요.")
     _open_in_os(path)
@@ -319,6 +355,48 @@ def r_open_url(h, body):
 @route("GET", "/api/library")
 def r_library(h, body):
     return library.scan()
+
+
+# ---- 과목 폴더, PDF 추가
+
+@route("POST", "/api/folders")
+def r_folders(h, body):
+    path = library.create_folder(str(body.get("parent") or ""), str(body.get("name") or ""))
+    return {"ok": True, "path": path}
+
+
+@route("POST", "/api/choose_pdfs")
+def r_choose_pdfs(h, body):
+    files = []
+    for raw in _choose_pdfs():
+        p = Path(raw)
+        if p.suffix.lower() == ".pdf" and p.is_file():
+            files.append({"path": str(p), "name": p.name, "size": p.stat().st_size})
+    return {"files": files}
+
+
+@route("POST", "/api/import")
+def r_import(h, body):
+    files = body.get("files")
+    return library.import_files(files if isinstance(files, list) else [], str(body.get("folder") or ""),
+                                str(body.get("new_folder") or ""))
+
+
+@route("POST", "/api/upload")
+def r_upload(h, body):
+    # 오류로 본문을 다 읽지 못해도 다음 요청이 꼬이지 않게 응답 후 연결을 닫아요
+    h.close_connection = True
+    try:
+        length = int(h.headers.get("Content-Length") or 0)
+    except ValueError:
+        raise ApiError(400, "잘못된 요청이에요.")
+    return library.save_upload(h.rfile, length, h.qp("folder"), h.qp("name"))
+
+
+@route("POST", "/api/move_doc")
+def r_move_doc(h, body):
+    folder = library.move_doc(str(body.get("id") or ""), str(body.get("folder") or ""))
+    return {"ok": True, "folder": folder}
 
 
 @route("GET", "/api/doc")
@@ -382,7 +460,8 @@ def r_pin(h, body, pin_id):
     pin = _get_pin(pin_id)
     msgs = db.list_messages(pin["id"])
     job = ai.running_job(pin["id"])
-    pin_info = dict(pin, msg_count=len(msgs), last_role=msgs[-1]["role"] if msgs else None)
+    pin_info = dict(pin, msg_count=len(msgs), last_role=msgs[-1]["role"] if msgs else None,
+                    answer_count=sum(1 for m in msgs if m["role"] == "assistant"))
     return {
         "pin": _pin_out(pin_info),
         "messages": [{"id": m["id"], "role": m["role"], "content": m["content"], "created_at": m["created_at"]}
@@ -438,6 +517,65 @@ def r_delete(h, body, pin_id):
             f.unlink()
         except OSError:
             pass
+    return {"ok": True}
+
+
+# ---- 질문 요약 노트
+
+def _get_note(note_id: str) -> dict:
+    note = db.get_note(int(note_id))
+    if not note:
+        raise ApiError(404, "노트를 찾을 수 없어요.")
+    return note
+
+
+@route("POST", r"/api/docs/([0-9a-f]+)/summary")
+def r_summary(h, body, doc_id):
+    if not db.get_document(doc_id):
+        raise ApiError(404, "문서를 찾을 수 없어요.")
+    if not ai.running_summary(doc_id) and not db.answer_count(doc_id):
+        raise ApiError(400, "답을 받은 질문이 있어야 요약 노트를 만들 수 있어요.")
+    return {"job_id": ai.start_summary(doc_id).id}
+
+
+@route("GET", r"/api/docs/([0-9a-f]+)/notes")
+def r_notes(h, body, doc_id):
+    job = ai.running_summary(doc_id)
+    return {"notes": db.list_notes(doc_id), "job": job.snapshot() if job else None}
+
+
+@route("GET", r"/api/notes/(\d+)")
+def r_note(h, body, note_id):
+    return _get_note(note_id)
+
+
+@route("POST", r"/api/notes/(\d+)/export")
+def r_note_export(h, body, note_id):
+    note = _get_note(note_id)
+    pdf = Path(_doc_path(note["doc_id"]))
+    doc = db.get_document(note["doc_id"]) or {}
+    title = doc.get("title") or pdf.stem
+    out_dir = pdf.parent / library.SUMMARY_DIR
+    try:
+        out_dir.mkdir(exist_ok=True)
+    except OSError as e:
+        raise ApiError(400, f"요약노트 폴더를 만들 수 없어요: {e}")
+    when = time.localtime(note["created_at"] or time.time())
+    fname = library.safe_filename(f"{title}_요약노트_{time.strftime('%Y%m%d-%H%M', when)}") + ".md"
+    target = library.unique_dest(out_dir, fname)
+    meta = (
+        f"> 교안 파일: {pdf.name}  \n"
+        f"> 만든 시각: {time.strftime('%Y-%m-%d %H:%M', when)}  \n"
+        f"> 기준: 핀 {note['pin_count']}개, 질문 {note['q_count']}개\n\n"
+    )
+    with open(target, "w", encoding="utf-8") as f:
+        f.write(meta + note["content"].strip() + "\n")
+    return {"ok": True, "path": str(target), "folder": library.rel_of(library.root_dir(), out_dir)}
+
+
+@route("POST", r"/api/notes/(\d+)/delete")
+def r_note_delete(h, body, note_id):
+    db.delete_note(_get_note(note_id)["id"])
     return {"ok": True}
 
 

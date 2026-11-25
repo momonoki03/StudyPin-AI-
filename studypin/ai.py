@@ -105,14 +105,17 @@ class PinContext:
 # ---------------------------------------------------------------- Job 관리
 
 class Job:
-    def __init__(self, pin_id: int):
+    def __init__(self, pin_id: int = 0, kind: str = "pin", doc_id: str | None = None):
         self.id = uuid.uuid4().hex[:16]
+        self.kind = kind  # "pin"(핀 답변) | "summary"(질문 요약 노트)
         self.pin_id = pin_id
+        self.doc_id = doc_id
         self.status = "running"  # running | done | error | cancelled
         self.text = ""
         self.note = "준비하는 중…"
         self.error: str | None = None
         self.message_id: int | None = None
+        self.note_id: int | None = None
         self.cancelled = False
         self.proc: subprocess.Popen | None = None
         self.resp = None
@@ -120,13 +123,15 @@ class Job:
 
     def snapshot(self) -> dict:
         return {
-            "id": self.id, "pin_id": self.pin_id, "status": self.status, "text": self.text,
-            "note": self.note, "error": self.error, "message_id": self.message_id,
+            "id": self.id, "kind": self.kind, "pin_id": self.pin_id, "doc_id": self.doc_id,
+            "status": self.status, "text": self.text, "note": self.note, "error": self.error,
+            "message_id": self.message_id, "note_id": self.note_id,
         }
 
 
 _jobs: dict[str, Job] = {}
 _pin_jobs: dict[int, str] = {}
+_doc_jobs: dict[str, str] = {}  # 문서 id -> 진행 중인 요약 노트 작업 id
 _jobs_lock = threading.Lock()
 
 
@@ -444,10 +449,11 @@ def _invoke_claude(job: Job, cmd: list[str], payload: bytes) -> _CCResult:
     return _CCResult(error=_friendly_cc_error(tail[-1500:]))
 
 
-def _call_claude(job: Job, exe: str, settings: dict, content: list, session_args: list[str]) -> _CCResult:
+def _call_claude(job: Job, exe: str, settings: dict, content: list, session_args: list[str],
+                 system_text: str | None = None) -> _CCResult:
     config.ensure_dirs()
     sp_file = config.WORK_DIR / f"system_prompt_{job.id}.txt"
-    sp_file.write_text(system_prompt(settings), encoding="utf-8")
+    sp_file.write_text(system_text if system_text is not None else system_prompt(settings), encoding="utf-8")
     payload = (json.dumps({"type": "user", "message": {"role": "user", "content": content}},
                           ensure_ascii=False) + "\n").encode("utf-8")
     optional = list(OPTIONAL_FLAGS)
@@ -557,10 +563,15 @@ def _api_messages(ctx: PinContext, msgs: list[dict]) -> list[dict]:
     return out
 
 
-def run_api(job: Job, settings: dict, ctx: PinContext, msgs: list[dict]) -> str:
+def _api_key(settings: dict) -> str:
     key = (settings.get("api_key") or "").strip()
     if not key:
         raise AIError("API 키가 아직 없어요. 설정에서 API 키를 입력하거나 연결 방식을 Claude Code로 바꿔 주세요.")
+    return key
+
+
+def run_api(job: Job, settings: dict, ctx: PinContext, msgs: list[dict]) -> str:
+    key = _api_key(settings)
     body = {
         "model": settings.get("api_model") or config.API_MODELS[0],
         "max_tokens": 4096,
@@ -568,6 +579,11 @@ def run_api(job: Job, settings: dict, ctx: PinContext, msgs: list[dict]) -> str:
         "messages": _api_messages(ctx, msgs),
         "stream": True,
     }
+    return _api_stream(job, key, body)
+
+
+def _api_stream(job: Job, key: str, body: dict) -> str:
+    """API에 스트리밍으로 요청하고, 받은 글자를 job.text에 계속 채워요."""
     req = urllib.request.Request(api_url(), data=json.dumps(body).encode("utf-8"), method="POST",
                                  headers=_api_headers(key))
     try:
@@ -617,6 +633,200 @@ def run_api(job: Job, settings: dict, ctx: PinContext, msgs: list[dict]) -> str:
         except Exception:
             pass
     return text
+
+
+# ---------------------------------------------------------------- 질문 요약 노트
+
+SUMMARY_PROMPT = """너는 학생의 학습 코치야. 아래는 학생이 한 교안을 공부하면서 페이지 곳곳에 핀을 찍고
+튜터에게 한 질문과 받은 답이야. 이것을 바탕으로 학생 본인이 다시 볼 "질문 요약 노트"를
+마크다운으로 써.
+
+규칙:
+- 학생의 질문 내용과 횟수, 미해결 여부, 같은 개념을 반복해서 물었는지를 근거로 판단해.
+  근거 없이 추측하지 말고, 질문에 없는 약점을 지어내지 마.
+- 쪽 번호는 [[p.12]] 형식으로 적어.
+- 수식은 LaTeX 대신 일반 텍스트와 유니코드 기호로 써.
+- 한국어 존댓말이 아니라 노트체(~함, ~임)로 간결하게 써.
+
+다음 구성으로 써:
+# (교안 제목) 질문 요약 노트
+## 한눈에 보기          — 3줄 요약: 무엇을 주로 물었고, 어디서 가장 막혔는지
+## 내가 약한 부분       — 약점 개념 3~6개. 각 항목: 개념 이름 / 왜 약점으로 보는지(근거 질문, 쪽) / 핵심 정리 2~3줄
+## 궁금했던 것 정리     — 질문을 주제별로 묶어 "Q. … → A. 핵심 한두 줄" 형식
+## 아직 해결 안 된 것   — 미해결 핀과 답이 없는 질문. 다음에 무엇을 확인하면 되는지
+## 복습 체크리스트      — "- [ ]" 체크박스 5~8개 (스스로 설명해 볼 것, 다시 볼 쪽)
+## 다음에 물어보면 좋을 질문 — 2~3개"""
+
+SUMMARY_MAX_CHARS = 60000
+SUMMARY_NEAR_CHARS = 400
+SUMMARY_ANSWER_LIMITS = (1200, 800, 500, 300)
+
+
+def _clip(text: str, limit: int) -> str:
+    text = (text or "").strip()
+    return text if len(text) <= limit else text[:limit].rstrip() + "…"
+
+
+def _qa_pairs(msgs: list[dict]) -> list[list]:
+    """메시지를 [질문, 답(없으면 None)] 쌍으로 묶어요."""
+    pairs: list[list] = []
+    for m in msgs:
+        if m["role"] == "user":
+            pairs.append([m["content"], None])
+        elif pairs:
+            prev = pairs[-1][1]
+            pairs[-1][1] = m["content"] if prev is None else prev + "\n\n" + m["content"]
+    return pairs
+
+
+def build_summary_input(doc_id: str) -> tuple[str, int, int]:
+    """요약에 넣을 자료 (텍스트, 핀 수, 질문 수). 이미지는 보내지 않아요."""
+    doc = db.get_document(doc_id) or {}
+    path = library.resolve(doc_id)
+    title = doc.get("title") or (Path(path).stem if path else "교안")
+    items = []
+    for pin in db.list_pins(doc_id):  # 페이지, 핀 번호 순서
+        pairs = _qa_pairs(db.list_messages(pin["id"]))
+        if not pairs:
+            continue
+        near = ""
+        if path:
+            try:
+                near, _full = pdfdoc.text_for_pin(path, pin["page"], pin["x"], pin["y"])
+            except pdfdoc.PdfError:
+                near = ""
+        items.append({"pin": pin, "pairs": pairs, "near": _clip(re.sub(r"\s+", " ", near), SUMMARY_NEAR_CHARS)})
+    q_count = sum(len(it["pairs"]) for it in items)
+    a_count = sum(1 for it in items for _q, a in it["pairs"] if a is not None)
+    header = (
+        f"[교안 제목] {title} (총 {doc.get('page_count') or '?'}쪽)\n"
+        f"[기록] 핀 {len(items)}개, 질문 {q_count}개, 답을 받은 질문 {a_count}개\n"
+        "아래는 핀별 질문 기록이에요. 노트 제목에는 위의 교안 제목을 써."
+    )
+
+    def render(limit: int, dropped: set, with_near: bool = True) -> str:
+        parts = [header]
+        for it in items:
+            pin = it["pin"]
+            status = "해결됨" if pin["status"] == "resolved" else "미해결"
+            lines = [f"## 핀 {pin['num']} · {pin['page'] + 1}쪽 · 상태: {status} · 질문 {len(it['pairs'])}개"]
+            if with_near and it["near"]:
+                lines.append(f"[핀 주변 텍스트] {it['near']}")
+            for q, a in it["pairs"]:
+                lines.append(f"학생: {q.strip()}")  # 질문은 줄이지 않아요
+                if a is None:
+                    lines.append("튜터: (답변 없음)")
+                elif pin["id"] in dropped:
+                    lines.append("튜터: (답변 생략)")
+                else:
+                    lines.append(f"튜터: {_clip(a, limit)}")
+            parts.append("\n".join(lines))
+        return "\n\n".join(parts)
+
+    # 너무 길면 답변부터 줄이고, 그래도 길면 오래된 핀의 답변을 생략해요
+    for limit in SUMMARY_ANSWER_LIMITS:
+        text = render(limit, set())
+        if len(text) <= SUMMARY_MAX_CHARS:
+            return text, len(items), q_count
+    dropped: set = set()
+    limit = SUMMARY_ANSWER_LIMITS[-1]
+    for it in sorted(items, key=lambda x: x["pin"].get("created_at") or 0):
+        dropped.add(it["pin"]["id"])
+        text = render(limit, dropped)
+        if len(text) <= SUMMARY_MAX_CHARS:
+            return text, len(items), q_count
+    return render(limit, dropped, with_near=False), len(items), q_count
+
+
+def start_summary(doc_id: str) -> Job:
+    """요약 노트 작업 시작. 같은 문서에서 이미 진행 중이면 그 작업을 돌려줘요."""
+    with _jobs_lock:
+        jid = _doc_jobs.get(doc_id)
+        if jid and jid in _jobs and _jobs[jid].status == "running":
+            return _jobs[jid]
+        job = Job(0, kind="summary", doc_id=doc_id)
+        _jobs[job.id] = job
+        _doc_jobs[doc_id] = job.id
+    threading.Thread(target=_run_summary_job, args=(job,), daemon=True).start()
+    _cleanup()
+    return job
+
+
+def running_summary(doc_id: str) -> Job | None:
+    jid = _doc_jobs.get(doc_id)
+    job = _jobs.get(jid) if jid else None
+    return job if job and job.status == "running" else None
+
+
+def _run_summary_job(job: Job) -> None:
+    try:
+        job.note = "질문을 모으는 중…"
+        text_in, pin_count, q_count = build_summary_input(job.doc_id)
+        if not q_count:
+            raise AIError("요약할 질문이 없어요.")
+        settings = config.get()
+        job.note = "요약 노트를 쓰는 중…"
+        if settings["backend"] == "api":
+            text = _summary_api(job, settings, text_in)
+        else:
+            text = _summary_claude(job, settings, text_in)
+        text = (text or "").strip()
+        if job.cancelled:
+            job.status = "cancelled"
+            return
+        if not text:
+            raise AIError("빈 노트를 받았어요. 다시 시도해 주세요.")
+        job.note_id = db.add_note(job.doc_id, text, pin_count, q_count)
+        job.text = text
+        job.status = "done"
+    except AIError as e:
+        if job.cancelled:
+            job.status = "cancelled"
+        else:
+            job.error = str(e)
+            job.status = "error"
+    except pdfdoc.PdfError as e:
+        job.error = str(e)
+        job.status = "error"
+    except Exception as e:
+        log.exception("요약 노트 작업 실패")
+        job.error = f"예상하지 못한 오류가 났어요: {e}"
+        job.status = "error"
+    finally:
+        job.note = ""
+        job.proc = None
+        job.resp = None
+        job.finished = time.time()
+        with _jobs_lock:
+            if _doc_jobs.get(job.doc_id) == job.id:
+                del _doc_jobs[job.doc_id]
+
+
+def _summary_claude(job: Job, settings: dict, text_in: str) -> str:
+    exe = find_claude(settings.get("claude_path", ""))
+    if not exe:
+        raise AIError(NOT_FOUND_MSG)
+    res = _call_claude(job, exe, settings, [{"type": "text", "text": text_in}],
+                       ["--no-session-persistence"], system_text=SUMMARY_PROMPT)
+    if res.cancelled or res.ok:
+        return res.text
+    if res.unknown_option:
+        raise AIError(
+            f"설치된 Claude Code가 '{res.unknown_option}' 옵션을 지원하지 않아요. "
+            "명령 프롬프트에서 claude update 를 실행해 최신 버전으로 업데이트해 주세요."
+        )
+    raise AIError(res.error or "Claude Code에서 알 수 없는 오류가 났어요.")
+
+
+def _summary_api(job: Job, settings: dict, text_in: str) -> str:
+    body = {
+        "model": settings.get("api_model") or config.API_MODELS[0],
+        "max_tokens": 6000,
+        "system": SUMMARY_PROMPT,  # 설정의 "답변 스타일 추가 지시"는 요약에 넣지 않아요
+        "messages": [{"role": "user", "content": text_in}],
+        "stream": True,
+    }
+    return _api_stream(job, _api_key(settings), body)
 
 
 # ---------------------------------------------------------------- 연결 테스트

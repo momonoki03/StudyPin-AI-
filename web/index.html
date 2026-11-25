@@ -30,16 +30,22 @@
   <section id="view-library" class="view hidden">
     <header class="topbar">
       <div class="brand"><img src="/static/icon.svg" alt=""><span>StudyPin</span></div>
-      <button class="lib-path" id="lib-path" title="탐색기에서 폴더 열기"></button>
+      <button class="lib-path" id="lib-path" title="탐색기에서 지금 폴더 열기"></button>
       <div class="spacer"></div>
       <label class="search">
         <span class="i" data-icon="search"></span>
         <input id="lib-search" placeholder="교안 검색" autocomplete="off" spellcheck="false">
       </label>
+      <button class="btn" id="lib-new-folder" title="과목 폴더 만들기" data-icon="folderPlus">새 폴더</button>
+      <button class="btn" id="lib-add-pdf" title="내 컴퓨터의 PDF를 골라서 넣기" data-icon="filePlus">PDF 추가</button>
       <button class="icon-btn" id="lib-refresh" title="새로고침" data-icon="refresh"></button>
       <button class="icon-btn" id="lib-settings" title="설정" data-icon="settings"></button>
     </header>
     <main class="lib-main" id="lib-main"></main>
+    <div class="drop-overlay hidden" id="drop-overlay">
+      <div class="drop-box"><span data-icon="filePlus"></span>
+        <div>여기에 놓으면 <b id="drop-where"></b>에 추가돼요</div></div>
+    </div>
   </section>
 
   <!-- 읽기 화면: 왼쪽 PDF, 오른쪽 대화창 -->

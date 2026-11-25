@@ -21,6 +21,14 @@ const ICONS = {
   fitPage: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 9h8M8 12h8M8 15h5"/>',
   fitWidth: '<path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/>',
   search: '<circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/>',
+  folderPlus: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10.5v5M9.5 13h5"/>',
+  filePlus: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M12 11.5v5M9.5 14h5"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  more: '<circle cx="5" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="19" cy="12" r="1.4" fill="currentColor"/>',
+  copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+  download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
+  note: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
+  close: '<path d="M18 6L6 18M6 6l12 12"/>',
 };
 
 function icon(name) {
@@ -43,9 +51,16 @@ const S = {
   native: false,
   view: '',
   docs: [],
+  folders: [], // [{path, name, parent, pdfs, pins_open}]
+  folder: '', // 지금 보고 있는 과목 폴더 ('' = 맨 위)
   libRoot: '',
   libError: null,
   search: '',
+  notes: [], // 지금 문서의 요약 노트 목록 (본문 제외)
+  noteMode: false, // 오른쪽 대화창이 요약 노트 화면인지
+  noteView: null, // 보고 있는 노트 (null이면 만드는 중인 노트)
+  summaryJob: {}, // docId -> 요약 노트 작업 jobId
+  noteErrors: {}, // docId -> 요약 노트 오류
   doc: null,
   page: 0,
   pins: [],
@@ -93,13 +108,69 @@ function pageUrl(docId, p, w) {
   return `/api/page?id=${encodeURIComponent(docId)}&p=${p}&w=${w}&t=${encodeURIComponent(S.token)}`;
 }
 
+// 끌어다 놓은 PDF 올리기 (본문이 JSON이 아니라 파일 그대로예요)
+async function uploadPdf(file, folder) {
+  const url = `/api/upload?folder=${encodeURIComponent(folder)}&name=${encodeURIComponent(file.name)}`;
+  let res;
+  try {
+    res = await fetch(url, {
+      method: 'POST',
+      headers: { 'X-StudyPin-Token': S.token, 'Content-Type': 'application/pdf' },
+      body: file,
+    });
+  } catch (e) {
+    throw new Error('앱 서버와 연결이 끊겼어요');
+  }
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* 빈 응답 */ }
+  if (!res.ok) throw new Error(data.error || `오류가 났어요 (${res.status})`);
+  return data;
+}
+
 // ------------------------------------------------------------------ 공통 UI
-function toast(msg, bad = false, ms = 3600) {
+function toast(msg, bad = false, ms = 3600, action = null) {
   const el = document.createElement('div');
   el.className = 'toast' + (bad ? ' bad' : '');
   el.textContent = msg;
+  if (action) {
+    const b = document.createElement('button');
+    b.className = 'toast-btn';
+    b.textContent = action.label;
+    b.onclick = () => { el.remove(); action.onClick(); };
+    el.appendChild(b);
+    el.classList.add('has-action');
+  }
   $('#toast-root').appendChild(el);
   setTimeout(() => el.remove(), ms);
+}
+
+function fmtDate(ts) {
+  if (!ts) return '';
+  const d = new Date(ts * 1000);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function fmtSize(n) {
+  if (n >= 1048576) return (n / 1048576).toFixed(1) + 'MB';
+  return Math.max(1, Math.round(n / 1024)) + 'KB';
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch (e) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.cssText = 'position:fixed;opacity:0;left:-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand('copy'); } catch (e2) { /* 무시 */ }
+    ta.remove();
+    return ok;
+  }
 }
 
 function showView(name) {
@@ -224,15 +295,43 @@ async function loadLibrary() {
   try {
     const r = await api('/api/library');
     S.docs = r.docs || [];
+    S.folders = r.folders || [];
     S.libRoot = r.root || '';
     S.libError = r.ok ? null : r.error;
+    // 보던 폴더가 지워졌으면 남아 있는 가장 가까운 상위 폴더로 가요
+    while (S.folder && !S.folders.some((f) => f.path === S.folder)) S.folder = parentOf(S.folder);
   } catch (e) {
     S.libError = e.message;
   }
   if (S.view === 'library') renderLibrary();
 }
 
-function docCard(d) {
+// ---- 폴더 도우미 (경로는 서재 기준 상대경로, '/' 구분, 맨 위 = '')
+const byName = (a, b) => a.localeCompare(b, 'ko', { numeric: true });
+const parentOf = (path) => (path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : '');
+const folderName = (path) => (path ? path.slice(path.lastIndexOf('/') + 1) : '모든 교안');
+const folderTrail = (path) => ['모든 교안'].concat(path ? path.split('/') : []).join(' › ');
+const childFolders = (path) => S.folders.filter((f) => f.parent === path).sort((a, b) => byName(a.name, b.name));
+
+function enterFolder(path) {
+  closeMenu();
+  S.folder = path;
+  if (S.search) { S.search = ''; $('#lib-search').value = ''; }
+  renderLibrary();
+  $('#lib-main').scrollTop = 0;
+}
+
+function folderUp() {
+  if (S.folder) enterFolder(parentOf(S.folder));
+}
+
+function folderOptions(selected) {
+  const list = [{ path: '', label: '폴더 밖 (맨 위)' }].concat(
+    S.folders.slice().sort((a, b) => byName(a.path, b.path)).map((f) => ({ path: f.path, label: f.path.split('/').join(' › ') })));
+  return list.map((o) => `<option value="${esc(o.path)}" ${o.path === selected ? 'selected' : ''}>${esc(o.label)}</option>`).join('');
+}
+
+function docCard(d, showFolder = false) {
   const pages = d.pages || 0;
   const pct = d.opened_at && pages ? Math.min(100, Math.round(((d.max_page || 0) + 1) / pages * 100)) : 0;
   const thumb = d.error
@@ -241,24 +340,56 @@ function docCard(d) {
   const foot = d.opened_at
     ? `${(d.last_page || 0) + 1}쪽부터 이어 보기 · ${timeAgo(d.opened_at)}`
     : '아직 열어 보지 않았어요';
-  return `<button class="doc-card" data-id="${esc(d.id)}" title="${esc(d.file)}">${thumb}
-    <div class="doc-info">
+  const where = showFolder && d.folder
+    ? `<div class="doc-folder">${icon('folder')}<span>${esc(d.folder.split('/').join(' › '))}</span></div>` : '';
+  return `<div class="doc-card" role="button" tabindex="0" data-id="${esc(d.id)}" title="${esc(d.file)}">${thumb}
+    <button class="card-menu" data-menu="${esc(d.id)}" title="더 보기" aria-label="더 보기">${icon('more')}</button>
+    <div class="doc-info">${where}
       <div class="doc-title">${esc(d.name)}</div>
       <div class="doc-meta"><span>${pages}쪽</span>${d.pins ? `<span>· 핀 ${d.pins}개</span>` : ''}
         ${d.pins_open ? `<span class="badge">미해결 ${d.pins_open}</span>` : ''}</div>
       <div class="progress"><div style="width:${pct}%"></div></div>
       <div class="doc-foot">${foot}</div>
-    </div></button>`;
+    </div></div>`;
 }
 
-function libSection(title, docs) {
+function libSection(title, docs, showFolder = false) {
   return `<div class="lib-section"><h2>${esc(title)}<span class="count">${docs.length}</span></h2>
-    <div class="doc-grid">${docs.map(docCard).join('')}</div></div>`;
+    <div class="doc-grid">${docs.map((d) => docCard(d, showFolder)).join('')}</div></div>`;
+}
+
+function folderCard(f) {
+  return `<button class="folder-card" data-folder="${esc(f.path)}" title="${esc(f.path.split('/').join(' › '))}">
+    <span class="folder-ic">${icon('folder')}</span>
+    <span class="folder-info"><span class="folder-name">${esc(f.name)}</span>
+      <span class="folder-meta">PDF ${f.pdfs}개${f.pins_open ? ` <span class="badge">미해결 ${f.pins_open}</span>` : ''}</span></span>
+  </button>`;
+}
+
+function folderSection(title, list) {
+  return `<div class="lib-section"><h2>${esc(title)}<span class="count">${list.length}</span></h2>
+    <div class="folder-grid">${list.map(folderCard).join('')}
+      <button class="folder-card new" data-act="new-folder">${icon('plus')}<span>새 폴더</span></button></div></div>`;
+}
+
+function crumbsHtml() {
+  let acc = '';
+  const parts = S.folder.split('/');
+  let html = `<nav class="crumbs"><button class="icon-btn" data-act="up" title="상위 폴더로 (Backspace)">${icon('back')}</button>
+    <button class="crumb" data-crumb="">모든 교안</button>`;
+  parts.forEach((p, i) => {
+    acc = acc ? acc + '/' + p : p;
+    html += '<span class="crumb-sep">›</span>' + (i === parts.length - 1
+      ? `<span class="crumb cur">${esc(p)}</span>`
+      : `<button class="crumb" data-crumb="${esc(acc)}">${esc(p)}</button>`);
+  });
+  return html + '</nav>';
 }
 
 function renderLibrary() {
+  closeMenu();
   const root = S.libRoot || S.settings.library_dir || '';
-  $('#lib-path').innerHTML = icon('folder') + `<span>${esc(root)}</span>`;
+  $('#lib-path').innerHTML = icon('folder') + `<span>${esc(root)}${S.folder ? ' › ' + esc(S.folder.split('/').join(' › ')) : ''}</span>`;
   const main = $('#lib-main');
   if (S.libError) {
     main.innerHTML = `<div class="empty"><img class="empty-ill" src="/static/icon.svg" alt="">
@@ -267,34 +398,248 @@ function renderLibrary() {
     $('#lib-fix').onclick = () => showSetup();
     return;
   }
-  if (!S.docs.length) {
-    main.innerHTML = `<div class="empty"><img class="empty-ill" src="/static/icon.svg" alt="">
-      <div class="big">아직 PDF가 없어요</div>
-      <div>아래 폴더에 교안 PDF를 넣으면 여기에 자동으로 나타나요.<br><b>${esc(root)}</b></div>
-      <button class="btn primary" id="lib-open-empty">${icon('folder')} 폴더 열기</button></div>`;
-    $('#lib-open-empty').onclick = () => post('/api/open_folder', { which: 'library' }).catch((e) => toast(e.message, true));
+  const q = S.search.trim().toLowerCase();
+  if (q) { // 검색은 폴더 구분 없이 전체 교안에서 찾아요
+    const docs = S.docs.filter((d) => (d.name + ' ' + d.folder).toLowerCase().includes(q)).sort((a, b) => byName(a.name, b.name));
+    main.innerHTML = docs.length ? libSection('검색 결과', docs, true)
+      : '<div class="empty"><div class="big">검색 결과가 없어요</div></div>';
     return;
   }
-  const q = S.search.trim().toLowerCase();
-  const docs = q ? S.docs.filter((d) => (d.name + ' ' + d.folder).toLowerCase().includes(q)) : S.docs;
-  let html = '';
-  if (!q) {
-    const recent = S.docs.filter((d) => d.opened_at).sort((a, b) => b.opened_at - a.opened_at).slice(0, 4);
-    if (recent.length) html += libSection('최근 본 교안', recent);
+  if (!S.docs.length && !S.folders.length) {
+    main.innerHTML = `<div class="empty"><img class="empty-ill" src="/static/icon.svg" alt="">
+      <div class="big">아직 교안이 없어요</div>
+      <div>과목 폴더를 만들고 PDF를 추가해 보세요.<br>PDF 파일을 이 화면에 끌어다 놓아도 돼요.</div>
+      <div class="empty-actions"><button class="btn" data-act="new-folder">${icon('folderPlus')} 새 폴더</button>
+        <button class="btn primary" data-act="add-pdf">${icon('filePlus')} PDF 추가</button></div></div>`;
+    return;
   }
-  const groups = new Map();
-  docs.forEach((d) => {
-    const k = d.folder || '';
-    if (!groups.has(k)) groups.set(k, []);
-    groups.get(k).push(d);
-  });
-  const keys = [...groups.keys()].sort((a, b) => (a === '' ? -1 : b === '' ? 1 : a.localeCompare(b, 'ko', { numeric: true })));
-  keys.forEach((k) => {
-    const list = groups.get(k).sort((a, b) => a.name.localeCompare(b.name, 'ko', { numeric: true }));
-    html += libSection(k || (keys.length > 1 ? '폴더 바로 아래' : '모든 교안'), list);
-  });
-  if (!docs.length) html = '<div class="empty"><div class="big">검색 결과가 없어요</div></div>';
+  const subs = childFolders(S.folder);
+  const here = S.docs.filter((d) => (d.folder || '') === S.folder).sort((a, b) => byName(a.name, b.name));
+  let html = '';
+  if (!S.folder) {
+    const recent = S.docs.filter((d) => d.opened_at).sort((a, b) => b.opened_at - a.opened_at).slice(0, 4);
+    if (recent.length) html += libSection('최근 본 교안', recent, true);
+    html += folderSection('과목 폴더', subs);
+    if (here.length) html += libSection('폴더 밖 교안', here);
+  } else {
+    html += crumbsHtml();
+    if (subs.length) html += folderSection('하위 폴더', subs);
+    if (here.length) html += libSection('교안', here);
+    else if (!subs.length) {
+      html += `<div class="empty folder-empty"><div class="big">아직 교안이 없어요</div>
+        <div>오른쪽 위 [PDF 추가]로 넣어 보세요. PDF 파일을 끌어다 놓아도 돼요.</div>
+        <button class="btn primary" data-act="add-pdf">${icon('filePlus')} PDF 추가</button></div>`;
+    }
+  }
   main.innerHTML = html;
+}
+
+// ---- 교안 카드의 ⋯ 메뉴
+function closeMenu() {
+  const m = $('#pop-menu');
+  if (m) m.remove();
+}
+
+function openCardMenu(btn) {
+  closeMenu();
+  const d = S.docs.find((x) => x.id === btn.dataset.menu);
+  if (!d) return;
+  const r = btn.getBoundingClientRect();
+  const m = document.createElement('div');
+  m.id = 'pop-menu';
+  m.className = 'pop-menu';
+  m.innerHTML = `<button data-a="move">${icon('folder')} 다른 폴더로 이동</button>`;
+  document.body.appendChild(m);
+  m.style.top = (r.bottom + 4) + 'px';
+  m.style.left = Math.max(8, r.right - m.offsetWidth) + 'px';
+  m.querySelector('[data-a=move]').onclick = () => { closeMenu(); moveDocDialog(d); };
+}
+
+function moveDocDialog(d) {
+  const m = openModal(`<div class="modal"><h2>다른 폴더로 이동</h2>
+    <p class="modal-sub">${esc(d.file)}</p>
+    <label class="field-label" for="mv-folder">옮길 폴더</label>
+    <select class="input" id="mv-folder">${folderOptions(d.folder || '')}</select>
+    <p class="hint">핀, 대화, 진도는 그대로 남아요.</p>
+    <p class="form-error" id="mv-err"></p>
+    <div class="modal-actions"><button class="btn ghost" data-a="no">취소</button>
+      <button class="btn primary" data-a="yes">옮기기</button></div></div>`, { small: true });
+  const ok = m.querySelector('[data-a=yes]');
+  m.querySelector('[data-a=no]').onclick = () => m.close();
+  ok.onclick = async () => {
+    const folder = m.querySelector('#mv-folder').value;
+    if (folder === (d.folder || '')) { m.close(); return; }
+    ok.disabled = true;
+    try {
+      await post('/api/move_doc', { id: d.id, folder });
+      m.close();
+      toast(folder ? `${folderName(folder)} 폴더로 옮겼어요` : '맨 위 폴더로 옮겼어요');
+      await loadLibrary();
+    } catch (e) {
+      m.querySelector('#mv-err').textContent = e.message;
+    } finally {
+      ok.disabled = false;
+    }
+  };
+  m.querySelector('#mv-folder').focus();
+}
+
+// ---- 새 폴더
+function newFolderDialog() {
+  const parent = S.folder;
+  const m = openModal(`<div class="modal"><h2>새 과목 폴더</h2>
+    <label class="field-label" for="nf-name">폴더 이름</label>
+    <input class="input" id="nf-name" maxlength="60" autocomplete="off" spellcheck="false" placeholder="예: 제어공학">
+    <p class="hint">만들 위치: ${esc(folderTrail(parent))}</p>
+    <p class="form-error" id="nf-err"></p>
+    <div class="modal-actions"><button class="btn ghost" data-a="no">취소</button>
+      <button class="btn primary" data-a="yes">만들기</button></div></div>`, { small: true });
+  const inp = m.querySelector('#nf-name');
+  const err = m.querySelector('#nf-err');
+  const ok = m.querySelector('[data-a=yes]');
+  const submit = async () => {
+    const name = inp.value.trim();
+    if (!name) { err.textContent = '폴더 이름을 입력해 주세요.'; inp.focus(); return; }
+    if (ok.disabled) return;
+    ok.disabled = true;
+    try {
+      const r = await post('/api/folders', { name, parent });
+      m.close();
+      toast(`${folderName(r.path)} 폴더를 만들었어요`);
+      await loadLibrary();
+    } catch (e) {
+      err.textContent = e.message;
+      inp.focus();
+    } finally {
+      ok.disabled = false;
+    }
+  };
+  inp.addEventListener('keydown', (e) => { if (isSendKey(e)) { e.preventDefault(); submit(); } });
+  inp.addEventListener('input', () => { err.textContent = ''; });
+  m.querySelector('[data-a=no]').onclick = () => m.close();
+  ok.onclick = submit;
+  setTimeout(() => inp.focus(), 30);
+}
+
+// ---- PDF 추가 (파일 선택 → 폴더 고르기 → 복사)
+function reportAdded(added, skipped, folder) {
+  let msg = added.length ? `PDF ${added.length}개를 ${folderName(folder)}에 추가했어요` : '추가한 PDF가 없어요';
+  if (skipped.length) msg += '\n' + skipped.map((s) => `건너뜀: ${s.name} (${s.reason})`).join('\n');
+  toast(msg, !added.length, skipped.length ? 8000 : 3600);
+}
+
+async function addPdfs() {
+  let r;
+  try {
+    r = await post('/api/choose_pdfs');
+  } catch (e) {
+    toast(e.message, true);
+    return;
+  }
+  if (r.files && r.files.length) importDialog(r.files);
+}
+
+function importDialog(files) {
+  const m = openModal(`<div class="modal"><h2>어느 폴더에 넣을까요?</h2>
+    <p class="modal-sub">PDF ${files.length}개를 골랐어요. 원본 파일은 그대로 두고 복사해서 넣어요.</p>
+    <div class="file-list">${files.map((f) => `<div class="file-row"><span class="file-name" title="${esc(f.path)}">${esc(f.name)}</span>
+      <span class="file-size">${fmtSize(f.size)}</span></div>`).join('')}</div>
+    <label class="field-label" for="im-folder">넣을 폴더</label>
+    <select class="input" id="im-folder">${folderOptions(S.folder)}</select>
+    <label class="field-label" for="im-new">새 폴더 만들어서 넣기 (선택)</label>
+    <input class="input" id="im-new" maxlength="60" autocomplete="off" spellcheck="false"
+      placeholder="새 폴더 이름 (위에서 고른 폴더 안에 만들어요)">
+    <p class="form-error" id="im-err"></p>
+    <div class="modal-actions"><button class="btn ghost" data-a="no">취소</button>
+      <button class="btn primary" data-a="yes">추가하기</button></div></div>`);
+  const ok = m.querySelector('[data-a=yes]');
+  const submit = async () => {
+    if (ok.disabled) return;
+    ok.disabled = true;
+    ok.textContent = '추가하는 중…';
+    try {
+      const r = await post('/api/import', {
+        files: files.map((f) => f.path),
+        folder: m.querySelector('#im-folder').value,
+        new_folder: m.querySelector('#im-new').value.trim(),
+      });
+      m.close();
+      reportAdded(r.added || [], r.skipped || [], r.folder || '');
+      S.folder = r.folder || '';
+      if (S.search) { S.search = ''; $('#lib-search').value = ''; }
+      await loadLibrary();
+      $('#lib-main').scrollTop = 0;
+    } catch (e) {
+      m.querySelector('#im-err').textContent = e.message;
+      ok.disabled = false;
+      ok.textContent = '추가하기';
+    }
+  };
+  m.querySelector('#im-new').addEventListener('keydown', (e) => { if (isSendKey(e)) { e.preventDefault(); submit(); } });
+  m.querySelector('[data-a=no]').onclick = () => m.close();
+  ok.onclick = submit;
+  ok.focus();
+}
+
+// ---- 끌어다 놓기
+async function uploadFiles(files) {
+  const folder = S.folder;
+  const skipped = [];
+  let pdfs = files.filter((f) => {
+    if (/\.pdf$/i.test(f.name)) return true;
+    skipped.push({ name: f.name, reason: 'PDF 파일이 아니에요' });
+    return false;
+  });
+  if (pdfs.length > 50) {
+    pdfs.slice(50).forEach((f) => skipped.push({ name: f.name, reason: '한 번에 50개까지 추가할 수 있어요' }));
+    pdfs = pdfs.slice(0, 50);
+  }
+  if (!pdfs.length) { reportAdded([], skipped, folder); return; }
+  toast(`PDF ${pdfs.length}개를 추가하는 중…`, false, 1800);
+  const added = [];
+  for (const f of pdfs) {
+    if (f.size > 300 * 1024 * 1024) { skipped.push({ name: f.name, reason: '300MB보다 큰 파일이에요' }); continue; }
+    try {
+      const r = await uploadPdf(f, folder);
+      added.push(r.name);
+    } catch (e) {
+      skipped.push({ name: f.name, reason: e.message });
+    }
+  }
+  reportAdded(added, skipped, folder);
+  await loadLibrary();
+}
+
+function bindDrop() {
+  const view = $('#view-library');
+  const overlay = $('#drop-overlay');
+  let depth = 0;
+  const hasFiles = (e) => !!e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files');
+  const show = (on) => {
+    overlay.classList.toggle('hidden', !on);
+    if (on) $('#drop-where').textContent = folderName(S.folder);
+  };
+  // 창 아무 곳에나 파일을 놓아도 PDF가 브라우저로 열리지 않게 막아요
+  window.addEventListener('dragover', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  window.addEventListener('drop', (e) => { if (hasFiles(e)) e.preventDefault(); });
+  view.addEventListener('dragenter', (e) => {
+    if (!hasFiles(e) || S.libError || $('#modal-root').children.length) return;
+    depth++;
+    show(true);
+  });
+  view.addEventListener('dragleave', (e) => {
+    if (!hasFiles(e)) return;
+    depth = Math.max(0, depth - 1);
+    if (!depth) show(false);
+  });
+  view.addEventListener('drop', (e) => {
+    const on = depth > 0;
+    depth = 0;
+    show(false);
+    if (!hasFiles(e) || !on) return;
+    e.preventDefault();
+    uploadFiles(Array.from(e.dataTransfer.files || []));
+  });
 }
 
 // ------------------------------------------------------------------ 읽기 화면
@@ -312,6 +657,9 @@ async function openDoc(id) {
   S.selected = null;
   S.thread = null;
   S.draft = null;
+  S.notes = [];
+  S.noteMode = false;
+  S.noteView = null;
   S.page = Math.min(r.last_page || 0, r.pages.length - 1);
   S.pins.forEach((p) => { if (p.running && p.job_id) trackJob(p.job_id, p.id); });
   const img = $('#page-img');
@@ -324,6 +672,7 @@ async function openDoc(id) {
   applyReaderPrefs();
   renderPanel();
   showPage(0);
+  loadNotes();
 }
 
 function applyReaderPrefs() {
@@ -369,7 +718,7 @@ function showPage(dir) {
   if (S.fit === 'width') $('#stage').scrollTop = 0;
   layoutPage(dir);
   renderPins();
-  if (!S.selected) renderPanel();
+  if (!S.selected && !S.noteMode) renderPanel();
   scheduleProgress();
 }
 
@@ -535,6 +884,7 @@ async function sendComposer() {
     $('#composer').classList.add('hidden');
     S.pins.push(r.pin);
     trackJob(r.job_id, r.pin.id);
+    S.noteMode = false;
     if (S.panelHidden) setPanelHidden(false);
     S.selected = r.pin.id;
     S.thread = { pin: r.pin, messages: [r.message] };
@@ -551,7 +901,8 @@ async function sendComposer() {
 function renderPanel() {
   if (S.view !== 'reader') return;
   const panel = $('#panel');
-  if (S.selected && S.thread) renderThread(panel);
+  if (S.noteMode && S.doc) renderNote(panel);
+  else if (S.selected && S.thread) renderThread(panel);
   else renderPinList(panel);
 }
 
@@ -596,10 +947,14 @@ function renderPinList(panel) {
   panel.innerHTML = `<div class="panel-head"><div class="panel-title">질문 핀<span class="count">${all.length}</span></div>
     <span class="spacer"></span>
     ${all.length ? `<label class="filter"><input type="checkbox" id="flt-open" ${S.onlyOpen ? 'checked' : ''}>미해결만</label>` : ''}
-    </div><div class="panel-body"><div class="pin-list">${body}</div></div>`;
+    </div><div class="panel-body"><div class="pin-list">${body}</div></div>${noteFootHtml()}`;
   const flt = $('#flt-open');
   if (flt) flt.onchange = () => { S.onlyOpen = flt.checked; renderPanel(); };
   panel.querySelectorAll('.pin-item').forEach((b) => { b.onclick = () => selectPin(+b.dataset.pin); });
+  const mk = $('#note-make');
+  if (mk) { mk.onclick = makeSummary; $('#note-make-label').onclick = makeSummary; }
+  const last = $('#note-last');
+  if (last) last.onclick = () => openNote(S.notes[0].id);
   const curGroup = panel.querySelector(`.pin-group[data-page="${S.page}"]`);
   if (curGroup) curGroup.scrollIntoView({ block: 'nearest' });
 }
@@ -608,6 +963,7 @@ async function selectPin(id) {
   const pin = S.pins.find((p) => p.id === id);
   if (!pin) return;
   closeComposer();
+  S.noteMode = false;
   S.selected = id;
   S.thread = { pin, messages: null };
   if (pin.page !== S.page) {
@@ -625,8 +981,255 @@ async function selectPin(id) {
 function backToList() {
   S.selected = null;
   S.thread = null;
+  S.noteMode = false;
+  S.noteView = null;
   renderPins();
   renderPanel();
+}
+
+// ------------------------------------------------------------------ 질문 요약 노트
+function noteFootHtml() {
+  if (!S.doc) return '';
+  const running = !!S.summaryJob[S.doc.id];
+  const can = S.pins.some((p) => (p.answer_count || 0) > 0);
+  const disabled = !running && !can;
+  const tip = running ? '요약 노트를 만드는 중이에요' : can ? '질문 요약 노트 생성' : '답을 받은 질문이 있어야 만들 수 있어요';
+  const last = S.notes[0];
+  return `<div class="panel-foot note-cta${running ? ' busy' : ''}">
+    <span class="tip-wrap" data-tip="${esc(tip)}"><button class="round-plus" id="note-make" aria-label="${esc(tip)}"
+      ${disabled ? 'disabled' : ''}>${running ? '<span class="spinner"></span>' : icon('plus')}</button></span>
+    <div class="note-cta-text">
+      <button class="note-cta-label" id="note-make-label" ${disabled ? 'disabled' : ''}>${running
+        ? '요약 노트를 만드는 중…' : '질문을 모아서 요약 노트 만들기'}</button>
+      ${last ? `<button class="note-cta-sub" id="note-last">지난 노트 보기 · ${fmtDate(last.created_at)}</button>` : ''}
+    </div></div>`;
+}
+
+async function loadNotes() {
+  if (!S.doc) return;
+  const docId = S.doc.id;
+  try {
+    const r = await api(`/api/docs/${docId}/notes`);
+    if (!S.doc || S.doc.id !== docId) return;
+    S.notes = r.notes || [];
+    if (r.job && r.job.status === 'running' && !S.summaryJob[docId]) trackSummary(r.job.id, docId, r.job);
+    if (!S.selected) renderPanel();
+  } catch (e) { /* 노트 목록은 다음에 다시 */ }
+}
+
+// 쪽 표시([[p.12]])는 누르면 그 페이지로 가는 링크로, 체크박스는 기호로 바꿔요
+function noteHtml(md) {
+  return renderMarkdown(md || '')
+    .replace(/\[\[\s*p\.?\s*(\d+)(?:\s*[-~–]\s*(\d+))?\s*\]\]/gi, (_, a, b) =>
+      `<button class="page-link" data-page="${a}" title="${a}쪽으로 이동">p.${a}${b ? '–' + b : ''}</button>`)
+    .replace(/<li>\[( |x|X)\]\s*/g, (_, c) => `<li class="task">${c.trim() ? '☑' : '☐'} `);
+}
+
+function noteLiveHtml(job) {
+  const text = (job && job.text) || '';
+  const note = (job && job.note) || (text ? '' : '요약 노트를 준비하는 중…');
+  return `<div class="note-meta">질문을 모아서 요약 노트를 만드는 중이에요. 다른 핀이나 페이지를 봐도 계속 만들어요.</div>
+    <div class="md note-md" id="nt-live-md">${text ? withCaret(noteHtml(text)) : ''}</div>
+    <div class="live-note" id="nt-live-note" ${note ? '' : 'style="display:none"'}><span class="dots"><i></i><i></i><i></i></span>
+    <span id="nt-live-note-text">${esc(note)}</span></div>`;
+}
+
+function renderNote(panel) {
+  const docId = S.doc.id;
+  const jobId = S.summaryJob[docId];
+  const v = S.noteView;
+  const ready = !!(v && v.content != null);
+  let body;
+  if (v && !ready) {
+    body = '<div class="live-note"><span class="dots"><i></i><i></i><i></i></span> 불러오는 중…</div>';
+  } else if (ready) {
+    body = `<div class="note-meta">${fmtDate(v.created_at)} · 핀 ${v.pin_count}개 · 질문 ${v.q_count}개 기준</div>
+      <div class="md note-md">${noteHtml(v.content)}</div>`;
+  } else if (jobId) {
+    body = noteLiveHtml(S.jobs[jobId]);
+  } else if (S.noteErrors[docId]) {
+    body = `<div class="msg-error">${esc(S.noteErrors[docId])}<div><button class="btn" id="nt-retry">${icon('refresh')} 다시 시도</button></div></div>`;
+  } else {
+    body = '<div class="panel-empty">아직 만든 요약 노트가 없어요.</div>';
+  }
+  const key = ready ? 'n' + v.id : jobId ? 'live' : '';
+  const prev = $('#nt-body');
+  const keepScroll = prev && panel.dataset.noteKey === key ? prev.scrollTop : 0;
+  const rows = (jobId ? `<div class="hist-row live${v ? '' : ' on'}"><button class="hist-open" data-live="1">
+      <span class="spinner small"></span><span>지금 만드는 중…</span></button></div>` : '') +
+    S.notes.map((n) => `<div class="hist-row${v && v.id === n.id ? ' on' : ''}">
+      <button class="hist-open" data-note="${n.id}">${icon('note')}<span>${fmtDate(n.created_at)} · 질문 ${n.q_count}개 기준</span></button>
+      <button class="icon-btn hist-del" data-del="${n.id}" title="이 노트 삭제">${icon('trash')}</button></div>`).join('');
+  panel.innerHTML = `
+    <div class="panel-head thread-head">
+      <button class="icon-btn" id="nt-back" title="핀 목록으로 (Esc)">${icon('chevLeft')}</button>
+      <div class="panel-title">요약 노트</div>
+      <span class="spacer"></span>
+      <button class="icon-btn" id="nt-big" title="크게 보기" ${ready ? '' : 'disabled'}>${icon('expand')}</button>
+      <button class="icon-btn" id="nt-copy" title="복사 (마크다운)" ${ready ? '' : 'disabled'}>${icon('copy')}</button>
+      <button class="icon-btn" id="nt-save" title="md로 저장" ${ready ? '' : 'disabled'}>${icon('download')}</button>
+      <button class="icon-btn" id="nt-redo" title="다시 만들기" ${jobId ? 'disabled' : ''}>${icon('refresh')}</button>
+    </div>
+    <div class="panel-body note-body" id="nt-body">${body}</div>
+    ${rows ? `<div class="panel-foot note-history"><div class="note-history-title">지난 노트<span class="count">${S.notes.length}</span></div>
+      <div class="note-history-list">${rows}</div></div>` : ''}`;
+  panel.dataset.noteKey = key;
+  $('#nt-body').scrollTop = keepScroll;
+  $('#nt-back').onclick = backToList;
+  $('#nt-redo').onclick = makeSummary;
+  if (ready) {
+    $('#nt-big').onclick = () => openNoteModal(v);
+    $('#nt-copy').onclick = async () => toast((await copyText(v.content)) ? '노트를 복사했어요.' : '복사하지 못했어요.', false, 1800);
+    $('#nt-save').onclick = () => exportNote(v.id);
+  }
+  const retry = $('#nt-retry');
+  if (retry) retry.onclick = makeSummary;
+  panel.querySelectorAll('[data-note]').forEach((b) => { b.onclick = () => openNote(+b.dataset.note); });
+  panel.querySelectorAll('[data-del]').forEach((b) => { b.onclick = () => deleteNote(+b.dataset.del); });
+  const liveRow = panel.querySelector('[data-live]');
+  if (liveRow) liveRow.onclick = () => { S.noteView = null; renderPanel(); };
+}
+
+function enterNoteMode() {
+  closeComposer();
+  S.selected = null;
+  S.thread = null;
+  S.noteMode = true;
+  if (S.panelHidden) setPanelHidden(false);
+  renderPins();
+}
+
+async function makeSummary() {
+  if (!S.doc) return;
+  const docId = S.doc.id;
+  if (!S.summaryJob[docId]) {
+    try {
+      const r = await post(`/api/docs/${docId}/summary`);
+      delete S.noteErrors[docId];
+      trackSummary(r.job_id, docId);
+    } catch (e) {
+      toast(e.message, true);
+      return;
+    }
+  }
+  if (!S.doc || S.doc.id !== docId) return;
+  enterNoteMode();
+  S.noteView = null;
+  renderPanel();
+}
+
+async function openNote(id) {
+  if (!S.doc) return;
+  enterNoteMode();
+  S.noteView = { id };
+  renderPanel();
+  try {
+    const n = await api(`/api/notes/${id}`);
+    if (!S.noteMode || !S.noteView || S.noteView.id !== id) return;
+    S.noteView = n;
+    renderPanel();
+  } catch (e) {
+    toast(e.message, true);
+    S.notes = S.notes.filter((x) => x.id !== id);
+    backToList();
+  }
+}
+
+function openNoteModal(n) {
+  const m = openModal(`<div class="modal note-modal">
+    <div class="note-modal-head"><h2>요약 노트</h2>
+      <span class="note-meta">${fmtDate(n.created_at)} · 질문 ${n.q_count}개 기준</span><span class="spacer"></span>
+      <button class="btn" data-a="copy">${icon('copy')} 복사</button>
+      <button class="btn" data-a="save">${icon('download')} md로 저장</button>
+      <button class="icon-btn" data-a="close" title="닫기 (Esc)">${icon('close')}</button></div>
+    <div class="md note-md note-big">${noteHtml(n.content)}</div></div>`);
+  m.querySelector('[data-a=copy]').onclick = async () =>
+    toast((await copyText(n.content)) ? '노트를 복사했어요.' : '복사하지 못했어요.', false, 1800);
+  m.querySelector('[data-a=save]').onclick = () => exportNote(n.id);
+  m.querySelector('[data-a=close]').onclick = () => m.close();
+  m.addEventListener('click', (e) => {
+    const pl = e.target.closest('.page-link');
+    if (pl) { m.close(); goTo(+pl.dataset.page - 1); }
+  });
+}
+
+async function exportNote(id) {
+  try {
+    const r = await post(`/api/notes/${id}/export`);
+    toast('요약노트 폴더에 저장했어요', false, 7000, {
+      label: '폴더 열기',
+      onClick: () => post('/api/open_folder', { which: 'library', sub: r.folder }).catch((e) => toast(e.message, true)),
+    });
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function deleteNote(id) {
+  const ok = await confirmDialog('이 요약 노트를 지울까요? md로 저장해 둔 파일은 지워지지 않아요.', '삭제', true);
+  if (!ok) return;
+  try {
+    await post(`/api/notes/${id}/delete`);
+  } catch (e) {
+    toast(e.message, true);
+    return;
+  }
+  S.notes = S.notes.filter((n) => n.id !== id);
+  if (S.noteMode && S.noteView && S.noteView.id === id) {
+    if (S.doc && S.summaryJob[S.doc.id]) S.noteView = null;
+    else if (S.notes.length) { openNote(S.notes[0].id); return; } else { backToList(); return; }
+  }
+  renderPanel();
+}
+
+function trackSummary(jobId, docId, snap) {
+  if (!jobId) return;
+  S.jobs[jobId] = { kind: 'summary', docId, text: (snap && snap.text) || '', note: (snap && snap.note) || '', status: 'running' };
+  S.summaryJob[docId] = jobId;
+  if (!pollTimer) pollTimer = setInterval(pollJobs, 300);
+}
+
+function updateNoteLive(docId) {
+  if (S.view !== 'reader' || !S.doc || S.doc.id !== docId || !S.noteMode || S.noteView) return;
+  const job = S.jobs[S.summaryJob[docId]];
+  if (!job) return;
+  const md = $('#nt-live-md');
+  if (!md) { renderPanel(); return; }
+  const body = $('#nt-body');
+  const nearBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 120;
+  if (md.dataset.text !== job.text) {
+    md.innerHTML = job.text ? withCaret(noteHtml(job.text)) : '';
+    md.dataset.text = job.text;
+  }
+  const note = job.note || (job.text ? '' : '요약 노트를 준비하는 중…');
+  $('#nt-live-note').style.display = note ? '' : 'none';
+  $('#nt-live-note-text').textContent = note;
+  if (nearBottom) body.scrollTop = body.scrollHeight;
+}
+
+async function finishSummary(jobId, snap) {
+  const rec = S.jobs[jobId];
+  if (!rec) return;
+  delete S.jobs[jobId];
+  const docId = rec.docId;
+  if (S.summaryJob[docId] === jobId) delete S.summaryJob[docId];
+  const here = () => S.view === 'reader' && S.doc && S.doc.id === docId;
+  const watching = here() && S.noteMode && !S.noteView;
+  if (snap.status === 'done' && snap.note_id) {
+    delete S.noteErrors[docId];
+    if (here()) {
+      try {
+        const r = await api(`/api/docs/${docId}/notes`);
+        if (here()) S.notes = r.notes || [];
+      } catch (e) { /* 무시 */ }
+    }
+    if (watching && here() && S.noteMode && !S.noteView) { openNote(snap.note_id); return; }
+    toast('요약 노트를 만들었어요. 핀 목록 아래 [지난 노트 보기]에서 볼 수 있어요.', false, 5000);
+  } else if (snap.status === 'error') {
+    S.noteErrors[docId] = snap.error || '요약 노트를 만들지 못했어요.';
+    if (!watching) toast(S.noteErrors[docId], true, 6000);
+  }
+  if (here() && !S.selected) renderPanel();
 }
 
 async function loadThread(id) {
@@ -857,18 +1460,20 @@ async function pollJobs() {
   try {
     await Promise.all(ids.map(async (id) => {
       let j;
+      const end = (snap) => (S.jobs[id] && S.jobs[id].kind === 'summary' ? finishSummary(id, snap) : finishJob(id, snap));
       try {
         j = await api('/api/jobs/' + id);
       } catch (e) {
-        if (e.status === 404 || e.status === 0) finishJob(id, { status: 'error', error: e.message });
+        if (e.status === 404 || e.status === 0) end({ status: 'error', error: e.message });
         return;
       }
       const rec = S.jobs[id];
       if (!rec) return;
       rec.text = j.text || '';
       rec.note = j.note || '';
-      if (j.status === 'running') updateLive(rec.pinId);
-      else finishJob(id, j);
+      if (j.status !== 'running') end(j);
+      else if (rec.kind === 'summary') updateNoteLive(rec.docId);
+      else updateLive(rec.pinId);
     }));
   } finally {
     pollBusy = false;
@@ -921,7 +1526,7 @@ async function refreshPins() {
       if (p) S.thread.pin = Object.assign(S.thread.pin, p);
     }
     renderPins();
-    if (!S.selected) renderPanel();
+    if (!S.selected && !S.noteMode) renderPanel();
   } catch (e) { /* 다음에 다시 */ }
 }
 
@@ -1069,17 +1674,21 @@ function requestLayout() {
 }
 
 function onKeyDown(e) {
+  if (e.key === 'Escape' && $('#pop-menu')) { closeMenu(); return; }
   if ($('#modal-root').children.length) return;
   const tag = (e.target.tagName || '').toLowerCase();
   const typing = tag === 'textarea' || tag === 'input' || tag === 'select' || e.target.isContentEditable;
   if (S.view !== 'reader') {
-    if (e.key === '/' && !typing && S.view === 'library') { e.preventDefault(); $('#lib-search').focus(); }
+    if (S.view !== 'library' || typing) return;
+    if (e.key === '/') { e.preventDefault(); $('#lib-search').focus(); return; }
+    const up = (e.key === 'Backspace' && !e.altKey && !e.ctrlKey && !e.metaKey) || (e.altKey && e.key === 'ArrowLeft');
+    if (up && S.folder && !S.search.trim()) { e.preventDefault(); folderUp(); }
     return;
   }
   if (e.key === 'Escape') {
     if (!$('#composer').classList.contains('hidden')) { closeComposer(); return; }
     if (typing) { e.target.blur(); return; }
-    if (S.selected) { backToList(); return; }
+    if (S.selected || S.noteMode) { backToList(); return; }
     return;
   }
   if (e.key === 'F11' && S.native) { e.preventDefault(); toggleFullscreen(); return; }
@@ -1237,13 +1846,46 @@ function bindGlobal() {
   $('#setup-path').addEventListener('keydown', (e) => { if (e.key === 'Enter') setupGo(); });
 
   $('#lib-main').addEventListener('click', (e) => {
-    const card = e.target.closest('.doc-card');
+    const t = e.target;
+    const menu = t.closest('.card-menu');
+    if (menu) { openCardMenu(menu); return; }
+    const act = t.closest('[data-act]');
+    if (act) {
+      if (act.dataset.act === 'new-folder') newFolderDialog();
+      else if (act.dataset.act === 'add-pdf') addPdfs();
+      else if (act.dataset.act === 'up') folderUp();
+      return;
+    }
+    const crumb = t.closest('[data-crumb]');
+    if (crumb) { enterFolder(crumb.dataset.crumb); return; }
+    const fc = t.closest('.folder-card[data-folder]');
+    if (fc) { enterFolder(fc.dataset.folder); return; }
+    const card = t.closest('.doc-card');
     if (card) openDoc(card.dataset.id);
   });
+  $('#lib-main').addEventListener('keydown', (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && e.target.classList.contains('doc-card')) {
+      e.preventDefault();
+      openDoc(e.target.dataset.id);
+    }
+  });
+  $('#lib-main').addEventListener('scroll', closeMenu);
+  document.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest('#pop-menu') && !e.target.closest('.card-menu')) closeMenu();
+  }, true);
   $('#lib-search').addEventListener('input', (e) => { S.search = e.target.value; renderLibrary(); });
+  $('#lib-new-folder').onclick = newFolderDialog;
+  $('#lib-add-pdf').onclick = addPdfs;
   $('#lib-refresh').onclick = () => { loadLibrary(); toast('목록을 새로 불러왔어요.', false, 1600); };
   $('#lib-settings').onclick = openSettings;
-  $('#lib-path').onclick = () => post('/api/open_folder', { which: 'library' }).catch((e) => toast(e.message, true));
+  $('#lib-path').onclick = () => post('/api/open_folder', { which: 'library', sub: S.folder }).catch((e) => toast(e.message, true));
+  bindDrop();
+
+  // 요약 노트 안의 쪽 표시를 누르면 그 페이지로 가요
+  $('#panel').addEventListener('click', (e) => {
+    const pl = e.target.closest('.page-link');
+    if (pl) goTo(+pl.dataset.page - 1);
+  });
 
   bindReader();
   document.addEventListener('keydown', onKeyDown);

@@ -1,4 +1,4 @@
-"""SQLite 저장소: 문서 진도, 핀, 대화."""
+"""SQLite 저장소: 문서 진도, 핀, 대화, 요약 노트."""
 from __future__ import annotations
 
 import sqlite3
@@ -49,6 +49,15 @@ CREATE TABLE IF NOT EXISTS messages (
     created_at REAL
 );
 CREATE INDEX IF NOT EXISTS idx_messages_pin ON messages(pin_id);
+CREATE TABLE IF NOT EXISTS notes (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id     TEXT NOT NULL,
+    content    TEXT NOT NULL,      -- 마크다운
+    pin_count  INTEGER DEFAULT 0,  -- 몇 개 핀을 바탕으로 만들었는지
+    q_count    INTEGER DEFAULT 0,  -- 질문 수
+    created_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_notes_doc ON notes(doc_id);
 """
 
 
@@ -132,7 +141,8 @@ def list_pins(doc_id: str) -> list[dict]:
         """
         SELECT p.*,
                (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id) AS msg_count,
-               (SELECT role FROM messages m WHERE m.pin_id = p.id ORDER BY m.id DESC LIMIT 1) AS last_role
+               (SELECT role FROM messages m WHERE m.pin_id = p.id ORDER BY m.id DESC LIMIT 1) AS last_role,
+               (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND m.role = 'assistant') AS answer_count
         FROM pins p WHERE p.doc_id = ? ORDER BY p.page, p.num
         """,
         (doc_id,),
@@ -191,3 +201,36 @@ def add_message(pin_id: int, role: str, content: str) -> int:
         )
         execute("UPDATE pins SET updated_at=? WHERE id=?", (now, pin_id))
         return msg_id
+
+
+# ---------- 요약 노트 ----------
+
+def add_note(doc_id: str, content: str, pin_count: int, q_count: int) -> int:
+    return execute(
+        "INSERT INTO notes(doc_id, content, pin_count, q_count, created_at) VALUES(?,?,?,?,?)",
+        (doc_id, content, pin_count, q_count, time.time()),
+    )
+
+
+def list_notes(doc_id: str) -> list[dict]:
+    """노트 목록 (최신순, 본문 제외)."""
+    return query(
+        "SELECT id, doc_id, pin_count, q_count, created_at FROM notes WHERE doc_id=? ORDER BY created_at DESC, id DESC",
+        (doc_id,),
+    )
+
+
+def get_note(note_id: int) -> dict | None:
+    return one("SELECT * FROM notes WHERE id=?", (note_id,))
+
+
+def delete_note(note_id: int) -> None:
+    execute("DELETE FROM notes WHERE id=?", (note_id,))
+
+
+def answer_count(doc_id: str) -> int:
+    row = one(
+        "SELECT COUNT(*) AS n FROM messages m JOIN pins p ON p.id = m.pin_id WHERE p.doc_id=? AND m.role='assistant'",
+        (doc_id,),
+    )
+    return (row or {}).get("n") or 0
