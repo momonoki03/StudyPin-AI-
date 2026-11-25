@@ -46,6 +46,7 @@ DEFAULTS: dict = {
     "split": 0.8,  # 화면에서 PDF가 차지하는 비율
     "fit_mode": "page",  # "page"(쪽 맞춤) | "width"(폭 맞춤)
     "panel_hidden": False,
+    "pins_hidden": False,  # 공부할 때 페이지 위의 핀 숨기기
 }
 
 log = logging.getLogger("studypin.config")

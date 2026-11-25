@@ -29,6 +29,8 @@ const ICONS = {
   download: '<path d="M12 3v12M7 10l5 5 5-5M5 21h14"/>',
   note: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
   close: '<path d="M18 6L6 18M6 6l12 12"/>',
+  pinOn: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
+  pinOff: '<path d="M8.2 4.6A6.5 6.5 0 0 1 18.5 10c0 1.9-.8 3.8-1.8 5.4M14.6 18.4C13.2 20 12 21 12 21s-6.5-5.6-6.5-11c0-.9.2-1.8.5-2.6"/><path d="M3 3l18 18"/>',
 };
 
 function icon(name) {
@@ -73,6 +75,7 @@ const S = {
   fit: 'page',
   split: 0.8,
   panelHidden: false,
+  pinsHidden: false, // 페이지 위의 핀 숨기기 (고른 핀만 보여요)
   draft: null,
   pageSrc: '',
 };
@@ -237,6 +240,7 @@ function applySettings(s) {
   S.fit = s.fit_mode || 'page';
   S.split = s.split || 0.8;
   S.panelHidden = !!s.panel_hidden;
+  S.pinsHidden = !!s.pins_hidden;
 }
 
 function saveSettingsQuiet(changes) {
@@ -336,13 +340,14 @@ function docCard(d, showFolder = false) {
   const pct = d.opened_at && pages ? Math.min(100, Math.round(((d.max_page || 0) + 1) / pages * 100)) : 0;
   const thumb = d.error
     ? `<div class="thumb err" title="${esc(d.error)}">열 수 없는 PDF예요<br>(암호가 걸렸거나 손상된 파일)</div>`
-    : `<div class="thumb"><img loading="lazy" src="${pageUrl(d.id, 0, 480)}" alt=""></div>`;
+    : `<div class="thumb"><img loading="lazy" draggable="false" src="${pageUrl(d.id, 0, 480)}" alt=""></div>`;
   const foot = d.opened_at
     ? `${(d.last_page || 0) + 1}쪽부터 이어 보기 · ${timeAgo(d.opened_at)}`
     : '아직 열어 보지 않았어요';
   const where = showFolder && d.folder
     ? `<div class="doc-folder">${icon('folder')}<span>${esc(d.folder.split('/').join(' › '))}</span></div>` : '';
-  return `<div class="doc-card" role="button" tabindex="0" data-id="${esc(d.id)}" title="${esc(d.file)}">${thumb}
+  return `<div class="doc-card" role="button" tabindex="0" draggable="true" data-id="${esc(d.id)}"
+    title="${esc(d.file)} · 폴더로 끌어다 놓으면 옮겨져요">${thumb}
     <button class="card-menu" data-menu="${esc(d.id)}" title="더 보기" aria-label="더 보기">${icon('more')}</button>
     <div class="doc-info">${where}
       <div class="doc-title">${esc(d.name)}</div>
@@ -471,10 +476,8 @@ function moveDocDialog(d) {
     if (folder === (d.folder || '')) { m.close(); return; }
     ok.disabled = true;
     try {
-      await post('/api/move_doc', { id: d.id, folder });
+      await moveDoc(d, folder);
       m.close();
-      toast(folder ? `${folderName(folder)} 폴더로 옮겼어요` : '맨 위 폴더로 옮겼어요');
-      await loadLibrary();
     } catch (e) {
       m.querySelector('#mv-err').textContent = e.message;
     } finally {
@@ -482,6 +485,60 @@ function moveDocDialog(d) {
     }
   };
   m.querySelector('#mv-folder').focus();
+}
+
+async function moveDoc(d, folder) {
+  await post('/api/move_doc', { id: d.id, folder });
+  toast(`${d.name}을(를) ${folder ? folderName(folder) + ' 폴더' : '맨 위 폴더'}로 옮겼어요`);
+  await loadLibrary();
+}
+
+// ---- 교안 카드를 폴더 타일(또는 위쪽 경로)에 끌어다 놓아 옮기기
+const DOC_DRAG = 'application/x-studypin-doc';
+
+function bindCardDrag() {
+  const main = $('#lib-main');
+  // 놓을 수 있는 곳: 폴더 타일, 위쪽 경로(모든 교안 › …), 상위 폴더 버튼
+  const targetOf = (el) => {
+    const t = el.closest('.folder-card[data-folder], .crumb[data-crumb], [data-act=up]');
+    if (!t) return null;
+    const folder = t.dataset.folder != null ? t.dataset.folder : t.dataset.crumb != null ? t.dataset.crumb : parentOf(S.folder);
+    return { el: t, folder };
+  };
+  const clear = () => main.querySelectorAll('.drop-target').forEach((x) => x.classList.remove('drop-target'));
+  main.addEventListener('dragstart', (e) => {
+    const card = e.target.closest && e.target.closest('.doc-card');
+    if (!card) return;
+    closeMenu();
+    e.dataTransfer.setData(DOC_DRAG, card.dataset.id);
+    e.dataTransfer.effectAllowed = 'move';
+    card.classList.add('dragging');
+    main.classList.add('doc-dragging');
+  });
+  main.addEventListener('dragend', () => {
+    clear();
+    main.classList.remove('doc-dragging');
+    main.querySelectorAll('.dragging').forEach((x) => x.classList.remove('dragging'));
+  });
+  main.addEventListener('dragover', (e) => {
+    if (!Array.from(e.dataTransfer.types || []).includes(DOC_DRAG)) return;
+    const t = targetOf(e.target);
+    clear();
+    if (!t) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    t.el.classList.add('drop-target');
+  });
+  main.addEventListener('drop', async (e) => {
+    const id = e.dataTransfer.getData(DOC_DRAG);
+    const t = id && targetOf(e.target);
+    clear();
+    if (!t) return;
+    e.preventDefault();
+    const d = S.docs.find((x) => x.id === id);
+    if (!d || (d.folder || '') === t.folder) return;
+    try { await moveDoc(d, t.folder); } catch (err) { toast(err.message, true); }
+  });
 }
 
 // ---- 새 폴더
@@ -683,6 +740,10 @@ function applyReaderPrefs() {
   const stage = $('#stage');
   stage.classList.toggle('fit-page', S.fit === 'page');
   stage.classList.toggle('fit-width', S.fit === 'width');
+  const pinBtn = $('#rd-pins');
+  pinBtn.innerHTML = icon(S.pinsHidden ? 'pinOff' : 'pinOn');
+  pinBtn.classList.toggle('on', S.pinsHidden);
+  pinBtn.title = S.pinsHidden ? '핀이 숨겨져 있어요 (클릭하거나 P를 누르면 다시 보여요)' : '페이지의 핀 숨기기 (P)';
   const fitBtn = $('#rd-fit');
   fitBtn.innerHTML = icon(S.fit === 'page' ? 'fitPage' : 'fitWidth');
   fitBtn.title = S.fit === 'page' ? '지금: 쪽 맞춤 (클릭하면 폭 맞춤)' : '지금: 폭 맞춤 (클릭하면 쪽 맞춤)';
@@ -795,7 +856,8 @@ function isRunning(pinId) { return !!S.pinJob[pinId]; }
 function renderPins() {
   const layer = $('#pin-layer');
   if (!S.doc) { layer.innerHTML = ''; return; }
-  let html = S.pins.filter((p) => p.page === S.page).map((p) => {
+  // 핀을 숨겨도 지금 고른 핀은 보여요 (어디에 대한 대화인지 알 수 있게)
+  let html = S.pins.filter((p) => p.page === S.page && (!S.pinsHidden || p.id === S.selected)).map((p) => {
     const cls = ['pin'];
     if (p.status === 'resolved') cls.push('resolved');
     if (p.id === S.selected) cls.push('selected');
@@ -1539,6 +1601,14 @@ function setPanelHidden(hidden) {
   if (!hidden) renderPanel();
 }
 
+function togglePins() {
+  S.pinsHidden = !S.pinsHidden;
+  applyReaderPrefs();
+  renderPins();
+  saveSettingsQuiet({ pins_hidden: S.pinsHidden });
+  toast(S.pinsHidden ? '페이지의 핀을 숨겼어요. P를 누르면 다시 보여요.' : '핀을 다시 보여 줘요.', false, 1800);
+}
+
 function toggleFit() {
   S.fit = S.fit === 'page' ? 'width' : 'page';
   applyReaderPrefs();
@@ -1564,6 +1634,7 @@ function bindReader() {
   $('#edge-prev').onclick = prevPage;
   $('#edge-next').onclick = nextPage;
   $('#rd-fit').onclick = toggleFit;
+  $('#rd-pins').onclick = togglePins;
   $('#rd-full').onclick = toggleFullscreen;
   $('#rd-panel').onclick = () => setPanelHidden(!S.panelHidden);
   $('#rd-settings').onclick = openSettings;
@@ -1693,6 +1764,7 @@ function onKeyDown(e) {
   }
   if (e.key === 'F11' && S.native) { e.preventDefault(); toggleFullscreen(); return; }
   if (typing || e.altKey || e.ctrlKey || e.metaKey) return;
+  if (e.code === 'KeyP') { e.preventDefault(); togglePins(); return; } // 한글 입력 상태에서도 동작
   const pageMode = S.fit === 'page';
   switch (e.key) {
     case 'ArrowRight': nextPage(); break;
@@ -1880,6 +1952,7 @@ function bindGlobal() {
   $('#lib-settings').onclick = openSettings;
   $('#lib-path').onclick = () => post('/api/open_folder', { which: 'library', sub: S.folder }).catch((e) => toast(e.message, true));
   bindDrop();
+  bindCardDrag();
 
   // 요약 노트 안의 쪽 표시를 누르면 그 페이지로 가요
   $('#panel').addEventListener('click', (e) => {

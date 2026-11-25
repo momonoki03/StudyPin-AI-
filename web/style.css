@@ -179,6 +179,12 @@ textarea.input { height: auto; padding: 10px 12px; resize: vertical; line-height
 }
 .folder-card.new:hover { border-color: var(--accent); color: var(--accent); background: var(--accent-weak); box-shadow: none; transform: none; }
 .doc-card { position: relative; }
+.doc-card.dragging { opacity: .45; }
+/* 교안 카드를 끄는 동안: 놓을 수 있는 폴더를 강조해요 */
+.doc-dragging .folder-card[data-folder], .doc-dragging .crumb[data-crumb] { outline: 2px dashed var(--line-2); outline-offset: 2px; }
+.folder-card.drop-target, .crumb.drop-target, .icon-btn.drop-target {
+  outline: 2px solid var(--accent) !important; outline-offset: 2px; background: var(--accent-weak); color: var(--accent);
+}
 .doc-card:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .card-menu {
   position: absolute; top: 8px; right: 8px; width: 30px; height: 30px; border-radius: 8px; padding: 0;

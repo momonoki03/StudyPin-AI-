@@ -301,7 +301,7 @@ def r_state(h, body):
 def r_settings(h, body):
     changes: dict = {}
     for key in ("backend", "claude_path", "claude_model", "api_model", "custom_instructions",
-                "split", "fit_mode", "panel_hidden"):
+                "split", "fit_mode", "panel_hidden", "pins_hidden"):
         if key in body:
             changes[key] = body[key]
     if body.get("api_key"):
