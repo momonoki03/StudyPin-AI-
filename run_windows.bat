@@ -1,6 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if exist "%~dp0..\data\config.json" set "STUDYPIN_DATA=%~dp0..\data"
 set "PY=.venv\Scripts\python.exe"
 set "PYW=.venv\Scripts\pythonw.exe"
 
