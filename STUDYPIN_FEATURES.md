@@ -105,7 +105,7 @@
 
 ```json
 {
-  "ok": true, "root": "C:\\Users\\My\\Documents\\StudyPin",
+  "ok": true, "root": "C:\\Users\\<사용자>\\Documents\\StudyPin",
   "docs": [ ... 기존과 같음 (folder 필드 = 루트 기준 상대경로, '/' 구분) ... ],
   "folders": [
     { "path": "제어공학", "name": "제어공학", "parent": "", "pdfs": 3, "pins_open": 1 },

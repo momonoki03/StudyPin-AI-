@@ -136,7 +136,7 @@ class Handler(BaseHTTPRequestHandler):
         except pdfdoc.PdfError as e:
             self.json({"error": str(e)}, 422)
         except Exception as e:
-            log.exception("요청 처리 실패: %s", self.path)
+            log.exception("요청 처리 실패: %s", self.path.split("?", 1)[0])
             try:
                 self.json({"error": f"앱 내부 오류: {e}"}, 500)
             except Exception:
