@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "StudyPin"
-APP_VERSION = "0.3.1"
+APP_VERSION = "0.3.2"
 
 # 앱 코드가 있는 폴더 (StudyPin/)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -37,11 +37,14 @@ CLAUDE_MODELS = ["", "sonnet", "opus", "haiku"]
 
 DEFAULTS: dict = {
     "library_dir": "",
-    "backend": "claude_code",  # "claude_code" | "api"
+    "backend": "claude_code",  # "claude_code" | "api" | "local"
     "claude_path": "",
     "claude_model": "",
     "api_key": "",
     "api_model": API_MODELS[0],
+    # 로컬 AI (LM Studio, Ollama 같은 OpenAI 호환 서버)
+    "local_url": "http://localhost:1234/v1",
+    "local_model": "",  # "" = 서버에 올라온 첫 모델
     "custom_instructions": "",
     "split": 0.8,  # 화면에서 PDF가 차지하는 비율
     "fit_mode": "page",  # "page"(쪽 맞춤) | "width"(폭 맞춤)
@@ -84,12 +87,15 @@ def _validate(data: dict) -> dict:
         elif isinstance(default, str):
             value = value.strip() if isinstance(value, str) else default
         out[key] = value
-    if out["backend"] not in ("claude_code", "api"):
+    if out["backend"] not in ("claude_code", "api", "local"):
         out["backend"] = "claude_code"
     out["split"] = min(0.92, max(0.5, out["split"]))
     if out["fit_mode"] not in ("page", "width"):
         out["fit_mode"] = "page"
     out["custom_instructions"] = out["custom_instructions"][:2000]
+    if not out["local_url"]:
+        out["local_url"] = DEFAULTS["local_url"]
+    out["local_url"] = out["local_url"].rstrip("/")[:300]
     if not out["api_model"]:
         out["api_model"] = API_MODELS[0]
     if out["sync_role"] not in ("off", "host", "client"):

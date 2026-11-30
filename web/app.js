@@ -63,6 +63,7 @@ const S = {
   noteView: null, // 보고 있는 노트 (null이면 만드는 중인 노트)
   summaryJob: {}, // docId -> 요약 노트 작업 jobId
   noteErrors: {}, // docId -> 요약 노트 오류
+  reviewJob: {}, // docId -> 로컬 답 검토 작업 jobId
   doc: null,
   page: 0,
   pins: [],
@@ -719,6 +720,7 @@ async function openDoc(id) {
   S.noteView = null;
   S.page = Math.min(r.last_page || 0, r.pages.length - 1);
   S.pins.forEach((p) => { if (p.running && p.job_id) trackJob(p.job_id, p.id); });
+  if (r.review_job && r.review_job.status === 'running' && !S.jobs[r.review_job.id]) trackReview(r.review_job.id, r.id, r.review_job);
   const img = $('#page-img');
   img.removeAttribute('src');
   img.dataset.src = '';
@@ -860,10 +862,12 @@ function renderPins() {
   let html = S.pins.filter((p) => p.page === S.page && (!S.pinsHidden || p.id === S.selected)).map((p) => {
     const cls = ['pin'];
     if (p.status === 'resolved') cls.push('resolved');
+    if (p.flag) cls.push('flagged');
     if (p.id === S.selected) cls.push('selected');
     if (isRunning(p.id)) cls.push('running');
+    const tip = p.flag ? `확인 필요: Claude가 고칠 부분을 찾았어요\n${p.title}` : p.title;
     return `<button class="${cls.join(' ')}" data-pin="${p.id}" style="left:${p.x * 100}%;top:${p.y * 100}%"
-      title="${esc(p.title)}">${p.num}</button>`;
+      title="${esc(tip)}">${p.num}${p.flag ? '<i class="pin-bang">!</i>' : ''}</button>`;
   }).join('');
   if (S.draft && S.draft.page === S.page) {
     html += `<div class="pin draft" style="left:${S.draft.x * 100}%;top:${S.draft.y * 100}%"></div>`;
@@ -973,7 +977,9 @@ function pinMeta(p) {
   const parts = [];
   if (S.errors[p.id]) parts.push('<span class="warn">답변 실패</span>');
   else if (!p.answered) parts.push('<span class="warn">답변 없음</span>');
-  else parts.push(`질문 ${Math.max(1, Math.ceil(p.msg_count / 2))}개`);
+  else parts.push(`질문 ${Math.max(1, p.q_count || Math.ceil(p.msg_count / 2))}개`);
+  if (p.flag) parts.push('<span class="warn">⚠ 확인 필요</span>');
+  else if (p.unreviewed) parts.push('<span class="muted-tag">검토 전 로컬 답</span>');
   if (p.status === 'resolved') parts.push('해결됨');
   return parts.join(' · ');
 }
@@ -1000,7 +1006,7 @@ function renderPinList(panel) {
       const cur = page === S.page;
       body += `<div class="pin-group" data-page="${page}"><div class="pin-group-title ${cur ? 'current' : ''}">
         ${page + 1}쪽${cur ? ' · 지금 보는 페이지' : ''}</div>` +
-        list.map((p) => `<button class="pin-item ${p.status === 'resolved' ? 'resolved' : ''}" data-pin="${p.id}">
+        list.map((p) => `<button class="pin-item ${p.status === 'resolved' ? 'resolved' : ''} ${p.flag ? 'flagged' : ''}" data-pin="${p.id}">
           <span class="pin-badge">${p.num}</span>
           <span class="pin-item-main"><span class="pin-item-title">${esc(p.title)}</span>
           <span class="pin-item-meta">${pinMeta(p)}</span></span></button>`).join('') + '</div>';
@@ -1009,7 +1015,13 @@ function renderPinList(panel) {
   panel.innerHTML = `<div class="panel-head"><div class="panel-title">질문 핀<span class="count">${all.length}</span></div>
     <span class="spacer"></span>
     ${all.length ? `<label class="filter"><input type="checkbox" id="flt-open" ${S.onlyOpen ? 'checked' : ''}>미해결만</label>` : ''}
-    </div><div class="panel-body"><div class="pin-list">${body}</div></div>${noteFootHtml()}`;
+    </div>${reviewBarHtml()}<div class="panel-body"><div class="pin-list">${body}</div></div>${noteFootHtml()}`;
+  const rvStart = $('#rv-start');
+  if (rvStart) rvStart.onclick = startReview;
+  const rvStop = $('#rv-stop');
+  if (rvStop) rvStop.onclick = stopReview;
+  const rvNext = $('#rv-next');
+  if (rvNext) rvNext.onclick = () => { const f = S.pins.find((p) => p.flag); if (f) selectPin(f.id); };
   const flt = $('#flt-open');
   if (flt) flt.onchange = () => { S.onlyOpen = flt.checked; renderPanel(); };
   panel.querySelectorAll('.pin-item').forEach((b) => { b.onclick = () => selectPin(+b.dataset.pin); });
@@ -1334,15 +1346,28 @@ function messagesHtml() {
   const t = S.thread;
   const p = t.pin;
   if (!t.messages) return '<div class="live-note"><span class="dots"><i></i><i></i><i></i></span> 불러오는 중…</div>';
-  let html = t.messages.map((m) => (m.role === 'user'
-    ? `<div class="msg user"><div class="bubble">${esc(m.content)}</div></div>`
-    : `<div class="msg ai"><div class="md">${renderMarkdown(m.content)}</div></div>`)).join('');
+  const reviews = new Map();
+  t.messages.forEach((m) => { if (m.kind === 'review' && m.review_of) reviews.set(m.review_of, m); });
+  let html = t.messages.map((m) => {
+    if (m.role === 'user') return `<div class="msg user"><div class="bubble">${esc(m.content)}</div></div>`;
+    if (m.kind === 'review') {
+      if (m.verdict !== 'bad') return '';  // 괜찮음은 원래 답의 꼬리표로만 보여요
+      return `<div class="msg review-box"><div class="review-head">⚠️ Claude 검토: 고칠 부분이 있어요
+        ${m.ai ? `<span class="ai-tag">${esc(aiLabel(m.ai))}</span>` : ''}</div>
+        <div class="md">${renderMarkdown(m.content)}</div></div>`;
+    }
+    return `<div class="msg ai"><div class="md">${renderMarkdown(m.content)}</div>${aiTagsHtml(m, reviews.get(m.uid))}</div>`;
+  }).join('');
   const jobId = S.pinJob[p.id];
   if (jobId) {
     html += liveHtml(S.jobs[jobId]);
   } else if (t.messages.length && t.messages[t.messages.length - 1].role === 'user') {
     const err = S.errors[p.id] || '이 질문에 대한 답변을 받지 못했어요.';
     html += `<div class="msg-error">${esc(err)}<div><button class="btn" id="th-retry">${icon('refresh')} 다시 시도</button></div></div>`;
+  }
+  if (p.flag) {
+    html += `<div class="flag-note"><div>⚠️ Claude가 이 핀의 답에서 고칠 부분을 찾았어요. 위의 검토 내용을 읽어 보고 확인을 눌러 주세요.</div>
+      <button class="btn" id="th-flag-ok">${icon('check')} 확인했어요</button></div>`;
   }
   if (p.status === 'resolved' && !jobId) {
     html += `<div class="resolved-note">${icon('check')} 해결한 핀이에요. 이어서 물어보면 다시 미해결이 돼요.</div>`;
@@ -1394,6 +1419,44 @@ function renderThread(panel) {
 function bindMessageButtons() {
   const retry = $('#th-retry');
   if (retry) retry.onclick = retryPin;
+  const ok = $('#th-flag-ok');
+  if (ok) ok.onclick = clearFlag;
+}
+
+// "local:gemma-4-e4b" → "로컬 · gemma-4-e4b"
+function aiLabel(ai) {
+  if (!ai) return '';
+  const i = ai.indexOf(':');
+  const kind = i < 0 ? ai : ai.slice(0, i);
+  const model = i < 0 ? '' : ai.slice(i + 1);
+  const name = { local: '로컬', claude_code: 'Claude Code', api: 'Claude API' }[kind] || kind;
+  return model ? `${name} · ${model}` : name;
+}
+
+function aiTagsHtml(m, review) {
+  const kind = m.ai ? m.ai.split(':')[0] : '';
+  let html = m.ai
+    ? `<span class="ai-tag ${kind === 'local' ? 'local' : 'claude'}">${kind === 'local' ? '🖥' : '✳'} ${esc(aiLabel(m.ai))}</span>`
+    : '<span class="ai-tag none" title="이 답은 어떤 AI가 했는지 기록하기 전에 받은 답이에요">AI 기록 없음</span>';
+  if (review && review.verdict === 'bad') html += '<span class="rv-tag bad">⚠ 검토: 고칠 부분 있음</span>';
+  else if (review) html += `<span class="rv-tag ok" title="${esc(review.content)}">✓ Claude 검토: 괜찮음</span>`;
+  else if (kind === 'local' && m.uid) html += '<span class="rv-tag wait">검토 전</span>';
+  return `<div class="ai-tags">${html}</div>`;
+}
+
+async function clearFlag() {
+  const p = S.thread && S.thread.pin;
+  if (!p) return;
+  try {
+    await post(`/api/pins/${p.id}/flag`, { flag: 0 });
+    p.flag = 0;
+    replacePin({ id: p.id, flag: 0 });
+    renderPins();
+    rerenderMessages(false);
+    toast('확인했어요. 핀을 원래 색으로 돌렸어요.');
+  } catch (e) {
+    toast(e.message, true);
+  }
 }
 
 function rerenderMessages(scrollToBottom = true) {
@@ -1436,7 +1499,7 @@ async function sendFollowup() {
     if (S.thread && S.thread.pin.id === p.id && S.thread.messages) S.thread.messages.push(r.message);
     delete S.errors[p.id];
     p.status = 'open';
-    replacePin({ id: p.id, status: 'open', answered: false, msg_count: (p.msg_count || 0) + 1 });
+    replacePin({ id: p.id, status: 'open', answered: false, msg_count: (p.msg_count || 0) + 1, q_count: (p.q_count || 0) + 1 });
     trackJob(r.job_id, p.id);
     renderPins();
     rerenderMessages(true);
@@ -1522,7 +1585,12 @@ async function pollJobs() {
   try {
     await Promise.all(ids.map(async (id) => {
       let j;
-      const end = (snap) => (S.jobs[id] && S.jobs[id].kind === 'summary' ? finishSummary(id, snap) : finishJob(id, snap));
+      const end = (snap) => {
+        const kind = S.jobs[id] && S.jobs[id].kind;
+        if (kind === 'summary') return finishSummary(id, snap);
+        if (kind === 'review') return finishReview(id, snap);
+        return finishJob(id, snap);
+      };
       try {
         j = await api('/api/jobs/' + id);
       } catch (e) {
@@ -1534,6 +1602,7 @@ async function pollJobs() {
       rec.text = j.text || '';
       rec.note = j.note || '';
       if (j.status !== 'running') end(j);
+      else if (rec.kind === 'review') updateReview(id, j);
       else if (rec.kind === 'summary') updateNoteLive(rec.docId);
       else updateLive(rec.pinId);
     }));
@@ -1570,7 +1639,7 @@ async function finishJob(jobId, snap) {
   else delete S.errors[pinId];
   if (snap.status === 'done' && snap.message_id && S.thread && S.thread.pin.id === pinId && S.thread.messages) {
     if (!S.thread.messages.some((m) => m.id === snap.message_id)) {
-      S.thread.messages.push({ id: snap.message_id, role: 'assistant', content: snap.text });
+      S.thread.messages.push({ id: snap.message_id, role: 'assistant', content: snap.text, ai: snap.ai });
     }
   }
   if (S.doc) await refreshPins();
@@ -1583,6 +1652,8 @@ async function refreshPins() {
     const r = await api(`/api/doc?id=${encodeURIComponent(S.doc.id)}&pins_only=1`);
     if (!S.doc) return;
     S.pins = r.pins || [];
+    const rj = r.review_job;
+    if (rj && rj.status === 'running' && !S.jobs[rj.id]) trackReview(rj.id, S.doc.id, rj);
     if (S.thread) {
       const p = S.pins.find((x) => x.id === S.thread.pin.id);
       if (p) S.thread.pin = Object.assign(S.thread.pin, p);
@@ -1590,6 +1661,104 @@ async function refreshPins() {
     renderPins();
     if (!S.selected && !S.noteMode) renderPanel();
   } catch (e) { /* 다음에 다시 */ }
+}
+
+// ------------------------------------------------------------------ 로컬 AI 답 검토
+function reviewBarHtml() {
+  if (!S.doc) return '';
+  const jobId = S.reviewJob[S.doc.id];
+  const n = S.pins.reduce((a, p) => a + (p.unreviewed || 0), 0);
+  const flagged = S.pins.filter((p) => p.flag).length;
+  if (!jobId && !n && !flagged) return '';
+  let row = '';
+  if (jobId) {
+    const j = S.jobs[jobId] || {};
+    const prog = j.total ? ` (${Math.min((j.done || 0) + 1, j.total)}/${j.total})` : '';
+    row = `<span class="spinner small"></span><span class="rv-text">Claude가 검토하는 중…${prog}</span>
+      <button class="btn ghost" id="rv-stop">멈추기</button>`;
+  } else if (n) {
+    row = `<span class="rv-text">검토 전 로컬 AI 답 <b>${n}개</b></span>
+      <button class="btn" id="rv-start" title="이 PDF의 로컬 AI 답을 Claude가 하나씩 확인해요">Claude로 검토</button>`;
+  }
+  const fl = flagged ? `<button class="rv-flag" id="rv-next" title="빨간 핀으로 가기">⚠ 확인이 필요한 핀 ${flagged}개</button>` : '';
+  return `<div class="review-bar">${row ? `<div class="rv-row">${row}</div>` : ''}${fl}</div>`;
+}
+
+async function startReview() {
+  if (!S.doc) return;
+  const docId = S.doc.id;
+  const n = S.pins.reduce((a, p) => a + (p.unreviewed || 0), 0);
+  const ok = await confirmDialog(`이 PDF의 로컬 AI 답 ${n}개를 Claude가 검토할까요? 답 하나마다 Claude를 한 번씩 써요.`, '검토 시작');
+  if (!ok) return;
+  try {
+    const r = await post(`/api/docs/${docId}/review`);
+    trackReview(r.job_id, docId);
+    if (S.doc && S.doc.id === docId && !S.selected && !S.noteMode) renderPanel();
+  } catch (e) {
+    toast(e.message, true);
+  }
+}
+
+async function stopReview() {
+  const jobId = S.doc && S.reviewJob[S.doc.id];
+  if (!jobId) return;
+  try { await post(`/api/jobs/${jobId}/cancel`); } catch (e) { /* 이미 끝났을 수 있어요 */ }
+}
+
+function trackReview(jobId, docId, snap) {
+  if (!jobId) return;
+  S.jobs[jobId] = { kind: 'review', docId, text: '', note: '', status: 'running',
+    total: (snap && snap.total) || 0, done: (snap && snap.done) || 0, bad: (snap && snap.bad) || 0 };
+  S.reviewJob[docId] = jobId;
+  if (!pollTimer) pollTimer = setInterval(pollJobs, 300);
+}
+
+// 검토가 하나 끝날 때마다 핀 색과 대화를 새로 고쳐요
+function updateReview(jobId, j) {
+  const rec = S.jobs[jobId];
+  if (!rec) return;
+  const changed = rec.total !== j.total || rec.done !== j.done;
+  const moreDone = j.done !== rec.done;
+  rec.total = j.total; rec.done = j.done; rec.bad = j.bad;
+  if (!changed || !S.doc || S.doc.id !== rec.docId) return;
+  if (moreDone) { refreshPins(); refreshThread(); }
+  if (!S.selected && !S.noteMode) renderPanel();
+}
+
+async function refreshThread() {
+  if (!S.thread) return;
+  const id = S.thread.pin.id;
+  try {
+    const r = await api('/api/pins/' + id);
+    if (!S.thread || S.thread.pin.id !== id) return;
+    S.thread.messages = r.messages;
+    Object.assign(S.thread.pin, r.pin);
+    replacePin(r.pin);
+    renderPins();
+    rerenderMessages(false);
+  } catch (e) { /* 다음에 다시 */ }
+}
+
+async function finishReview(jobId, snap) {
+  const rec = S.jobs[jobId];
+  if (!rec) return;
+  delete S.jobs[jobId];
+  if (S.reviewJob[rec.docId] === jobId) delete S.reviewJob[rec.docId];
+  const done = snap.done || 0;
+  const bad = snap.bad || 0;
+  if (snap.status === 'done') {
+    toast(bad ? `검토를 마쳤어요. ${done}개 중 ${bad}개에서 고칠 부분을 찾았어요. 빨간 핀을 확인해 주세요.`
+      : `검토를 마쳤어요. ${done}개 모두 괜찮아요.`, false, 6000);
+  } else if (snap.status === 'cancelled') {
+    toast(`검토를 멈췄어요. ${done}개는 저장했어요.`, false, 4000);
+  } else if (snap.status === 'error') {
+    toast(snap.error || '검토하지 못했어요.', true, 9000);
+  }
+  if (S.doc && S.doc.id === rec.docId) {
+    await refreshPins();
+    await refreshThread();
+    if (!S.selected && !S.noteMode) renderPanel();
+  }
 }
 
 // ------------------------------------------------------------------ 화면 조작
@@ -1799,6 +1968,18 @@ function openSettings() {
         <span class="t">Claude Code (구독)</span><span class="d">지금 쓰는 Claude 구독으로 답해요. 따로 결제하지 않아요.</span></label>
       <label data-v="api"><input type="radio" name="backend" value="api">
         <span class="t">API 키</span><span class="d">Claude Console의 API 키로 답해요. 쓴 만큼 따로 결제돼요.</span></label>
+      <label data-v="local"><input type="radio" name="backend" value="local">
+        <span class="t">로컬 AI</span><span class="d">LM Studio 같은 내 컴퓨터의 AI로 답해요. 무료지만 덜 정확할 수 있어요.</span></label>
+    </div>
+
+    <div class="sub-fields" id="set-local">
+      <label class="field-label" for="set-local-url">서버 주소</label>
+      <input class="input" id="set-local-url" value="${esc(s.local_url || '')}" spellcheck="false"
+        placeholder="http://localhost:1234/v1">
+      <p class="hint">LM Studio는 http://localhost:1234/v1, Ollama는 http://localhost:11434/v1 이에요.</p>
+      <label class="field-label" for="set-local-model">모델 (선택)</label>
+      <input class="input" id="set-local-model" value="${esc(s.local_model || '')}" spellcheck="false"
+        placeholder="비워 두면 불러온 모델을 자동으로 써요 (예: google/gemma-4-e4b)">
     </div>
 
     <div class="sub-fields" id="set-cc">
@@ -1847,6 +2028,7 @@ function openSettings() {
     seg.querySelectorAll('label').forEach((l) => l.classList.toggle('on', l.dataset.v === backend));
     m.querySelector('#set-cc').classList.toggle('hidden', backend !== 'claude_code');
     m.querySelector('#set-api').classList.toggle('hidden', backend !== 'api');
+    m.querySelector('#set-local').classList.toggle('hidden', backend !== 'local');
   };
   seg.querySelectorAll('label').forEach((l) => { l.onclick = (e) => { e.preventDefault(); backend = l.dataset.v; paint(); }; });
   paint();
@@ -1867,6 +2049,8 @@ function openSettings() {
       claude_path: m.querySelector('#set-cc-path').value.trim(),
       claude_model: m.querySelector('#set-cc-model').value,
       api_model: m.querySelector('#set-api-model').value.trim(),
+      local_url: m.querySelector('#set-local-url').value.trim(),
+      local_model: m.querySelector('#set-local-model').value.trim(),
       custom_instructions: m.querySelector('#set-custom').value,
       ...syncUi.payload(),
     };

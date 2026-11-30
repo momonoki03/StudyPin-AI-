@@ -104,6 +104,12 @@ _V3_COLUMNS = [
     ("notes", "origin", "TEXT"),
     ("documents", "progress_updated_at", "REAL"),
     ("documents", "rev", "INTEGER DEFAULT 0"),
+    # 0.3.2: 어떤 AI가 답했는지, Claude 검토 결과, 확인이 필요한 핀(빨간 핀)
+    ("messages", "ai", "TEXT"),          # 예: "local:gemma-4-e4b", "claude_code:claude-opus-5-5"
+    ("messages", "kind", "TEXT"),        # NULL = 보통 메시지, "review" = Claude 검토 결과
+    ("messages", "verdict", "TEXT"),     # 검토 결과: "ok" | "bad"
+    ("messages", "review_of", "TEXT"),   # 검토한 답의 uid
+    ("pins", "flag", "INTEGER DEFAULT 0"),  # 1 = 검토에서 이상한 답이 나와서 확인이 필요해요
 ]
 
 _V3_INDEXES = """
@@ -114,6 +120,7 @@ CREATE INDEX IF NOT EXISTS idx_pins_rev ON pins(rev);
 CREATE INDEX IF NOT EXISTS idx_messages_rev ON messages(rev);
 CREATE INDEX IF NOT EXISTS idx_notes_rev ON notes(rev);
 CREATE INDEX IF NOT EXISTS idx_documents_rev ON documents(rev);
+CREATE INDEX IF NOT EXISTS idx_messages_review ON messages(review_of);
 """
 
 
@@ -321,14 +328,24 @@ def pin_stats() -> dict[str, dict]:
 
 # ---------- 핀 ----------
 
+# 아직 Claude가 검토하지 않은 로컬 AI 답 (m = messages 별칭)
+UNREVIEWED_SQL = (
+    "m.role = 'assistant' AND m.kind IS NULL AND m.ai LIKE 'local:%' "
+    "AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.review_of = m.uid)"
+)
+
+
 def list_pins(doc_id: str) -> list[dict]:
     return query(
         """
         SELECT p.*,
                (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id) AS msg_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND m.role = 'user') AS q_count,
                (SELECT role FROM messages m WHERE m.pin_id = p.id
                 ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_role,
-               (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND m.role = 'assistant') AS answer_count
+               (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND m.role = 'assistant'
+                AND m.kind IS NULL) AS answer_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND """ + UNREVIEWED_SQL + """) AS unreviewed
         FROM pins p WHERE p.doc_id = ? AND p.deleted = 0 ORDER BY p.page, p.num
         """,
         (doc_id,),
@@ -354,6 +371,12 @@ def create_pin(doc_id: str, page: int, x: float, y: float, title: str) -> dict:
             (doc_id, row["n"], page, x, y, title, now, now, new_uid(), next_rev(), _device_id),
         )
         return get_pin(pin_id)
+
+
+def set_pin_flag(pin_id: int, flag: int) -> None:
+    with _lock:
+        execute("UPDATE pins SET flag=?, updated_at=?, rev=?, origin=? WHERE id=?",
+                (1 if flag else 0, time.time(), next_rev(), _device_id, pin_id))
 
 
 def set_pin_status(pin_id: int, status: str) -> None:
@@ -390,14 +413,16 @@ def list_messages(pin_id: int) -> list[dict]:
     return query("SELECT * FROM messages WHERE pin_id=? ORDER BY created_at, id", (pin_id,))
 
 
-def add_message(pin_id: int, role: str, content: str) -> int:
+def add_message(pin_id: int, role: str, content: str, ai: str | None = None, kind: str | None = None,
+                verdict: str | None = None, review_of: str | None = None) -> int:
     with _lock:
         now = time.time()
         pin = get_pin(pin_id)
         msg_id = execute(
-            "INSERT INTO messages(pin_id, role, content, created_at, uid, pin_uid, rev, origin) "
-            "VALUES(?,?,?,?,?,?,?,?)",
-            (pin_id, role, content, now, new_uid(), pin["uid"] if pin else None, next_rev(), _device_id),
+            "INSERT INTO messages(pin_id, role, content, created_at, uid, pin_uid, rev, origin, ai, kind, verdict, "
+            "review_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pin_id, role, content, now, new_uid(), pin["uid"] if pin else None, next_rev(), _device_id,
+             ai, kind, verdict, review_of),
         )
         # 핀의 updated_at이 바뀌면 다른 기기와 비교(LWW)할 수 있게 핀도 변경으로 표시해요
         execute("UPDATE pins SET updated_at=?, rev=?, origin=? WHERE id=?", (now, next_rev(), _device_id, pin_id))
@@ -438,7 +463,7 @@ def delete_note(note_id: int) -> None:
 def answer_count(doc_id: str) -> int:
     row = one(
         "SELECT COUNT(*) AS n FROM messages m JOIN pins p ON p.id = m.pin_id "
-        "WHERE p.doc_id=? AND p.deleted=0 AND m.role='assistant'",
+        "WHERE p.doc_id=? AND p.deleted=0 AND m.role='assistant' AND m.kind IS NULL",
         (doc_id,),
     )
     return (row or {}).get("n") or 0

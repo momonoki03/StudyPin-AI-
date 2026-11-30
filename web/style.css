@@ -590,3 +590,48 @@ select.input { padding-right: 8px; }
 ::-webkit-scrollbar-thumb { background: rgba(0, 0, 0, .16); border-radius: 10px; border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(0, 0, 0, .28); background-clip: padding-box; border: 2px solid transparent; }
 ::-webkit-scrollbar-track { background: transparent; }
+
+/* 어떤 AI가 답했는지, Claude 검토 (0.3.2) */
+.pin.flagged { background: var(--red); }
+.pin.flagged.selected { box-shadow: 0 0 0 4px rgba(229, 72, 77, .3), 0 2px 6px rgba(0, 0, 0, .3); }
+.pin .pin-bang {
+  position: absolute; top: -7px; right: -8px; width: 14px; height: 14px; border-radius: 50%;
+  background: #fff; color: var(--red); font-style: normal; font-size: 10px; font-weight: 800;
+  display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 3px rgba(0, 0, 0, .3);
+}
+.pin-item.flagged .pin-badge { background: var(--red); }
+.pin-item-meta .muted-tag { color: var(--ink-3); }
+
+.ai-tags { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.ai-tag, .rv-tag {
+  font-size: 11.5px; line-height: 1; padding: 4px 7px; border-radius: 6px; white-space: nowrap;
+  background: var(--hover); color: var(--ink-2);
+}
+.ai-tag.local { background: #f3eefc; color: #6a3fb5; }
+.ai-tag.claude { background: #fbefe6; color: #a35420; }
+.ai-tag.none { background: transparent; color: var(--ink-3); padding-left: 0; }
+.rv-tag.ok { background: var(--ok-weak); color: var(--ok); cursor: help; }
+.rv-tag.bad { background: #fdecec; color: var(--danger); }
+.rv-tag.wait { background: transparent; color: var(--ink-3); border: 1px dashed var(--line-2); }
+
+.msg.review-box {
+  border: 1px solid #f2c9c9; background: #fdf6f6; border-radius: 10px; padding: 10px 12px;
+  font-size: 14px; line-height: 1.7; word-break: break-word;
+}
+.review-head { font-size: 12.5px; font-weight: 700; color: var(--danger); margin-bottom: 6px;
+               display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.review-head .ai-tag { font-weight: 400; }
+.flag-note {
+  font-size: 12.8px; line-height: 1.55; color: #8a2b2b; background: #fdecec; border-radius: 9px;
+  padding: 9px 11px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start;
+}
+.flag-note .btn { height: 30px; }
+
+.review-bar { flex: none; border-bottom: 1px solid var(--line); padding: 8px 14px; display: flex;
+              flex-direction: column; gap: 6px; background: #fbfaf7; }
+.rv-row { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); }
+.rv-row .rv-text { flex: 1; min-width: 0; }
+.rv-row .btn { height: 30px; flex: none; }
+.rv-flag { border: none; background: none; padding: 0; text-align: left; cursor: pointer;
+           font-size: 12.5px; color: var(--danger); font-weight: 600; }
+.rv-flag:hover { text-decoration: underline; }

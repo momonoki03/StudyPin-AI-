@@ -188,8 +188,11 @@ def _pin_out(p: dict) -> dict:
         "id": p["id"], "num": p["num"], "page": p["page"], "x": p["x"], "y": p["y"],
         "status": p["status"], "title": p.get("title") or "",
         "msg_count": p.get("msg_count") or 0,
+        "q_count": p.get("q_count") or 0,
         "answered": p.get("last_role") == "assistant",
         "answer_count": p.get("answer_count") or 0,
+        "unreviewed": p.get("unreviewed") or 0,
+        "flag": 1 if p.get("flag") else 0,
         "running": bool(job), "job_id": job.id if job else None,
         "updated_at": p.get("updated_at"),
     }
@@ -301,7 +304,7 @@ def r_state(h, body):
 @route("POST", "/api/settings")
 def r_settings(h, body):
     changes: dict = {}
-    for key in ("backend", "claude_path", "claude_model", "api_model", "custom_instructions",
+    for key in ("backend", "claude_path", "claude_model", "api_model", "local_url", "local_model", "custom_instructions",
                 "split", "fit_mode", "panel_hidden", "pins_hidden",
                 "sync_role", "sync_port", "sync_host", "device_name"):
         if key in body:
@@ -412,8 +415,10 @@ def r_move_doc(h, body):
 def r_doc(h, body):
     doc_id = h.qp("id")
     pins = [_pin_out(p) for p in db.list_pins(doc_id)]
+    review = ai.running_review(doc_id)
+    review = review.snapshot() if review else None
     if h.qp("pins_only"):
-        return {"pins": pins}
+        return {"pins": pins, "review_job": review}
     path = _doc_path(doc_id)
     doc = db.get_document(doc_id) or {}
     sizes = pdfdoc.page_sizes(path)
@@ -421,7 +426,7 @@ def r_doc(h, body):
     last = min(max(0, doc.get("last_page") or 0), max(0, len(sizes) - 1))
     return {
         "id": doc_id, "title": doc.get("title") or Path(path).stem, "file": Path(path).name,
-        "pages": sizes, "last_page": last, "pins": pins,
+        "pages": sizes, "last_page": last, "pins": pins, "review_job": review,
     }
 
 
@@ -469,11 +474,17 @@ def r_pin(h, body, pin_id):
     pin = _get_pin(pin_id)
     msgs = db.list_messages(pin["id"])
     job = ai.running_job(pin["id"])
+    reviewed = {m.get("review_of") for m in msgs if m.get("kind") == "review"}
     pin_info = dict(pin, msg_count=len(msgs), last_role=msgs[-1]["role"] if msgs else None,
-                    answer_count=sum(1 for m in msgs if m["role"] == "assistant"))
+                    q_count=sum(1 for m in msgs if m["role"] == "user"),
+                    answer_count=sum(1 for m in msgs if m["role"] == "assistant" and not m.get("kind")),
+                    unreviewed=sum(1 for m in msgs if m["role"] == "assistant" and not m.get("kind")
+                                   and (m.get("ai") or "").startswith("local:") and m.get("uid") not in reviewed))
     return {
         "pin": _pin_out(pin_info),
-        "messages": [{"id": m["id"], "role": m["role"], "content": m["content"], "created_at": m["created_at"]}
+        "messages": [{"id": m["id"], "uid": m.get("uid"), "role": m["role"], "content": m["content"],
+                      "created_at": m["created_at"], "ai": m.get("ai"), "kind": m.get("kind"),
+                      "verdict": m.get("verdict"), "review_of": m.get("review_of")}
                      for m in msgs],
         "job": job.snapshot() if job else None,
     }
@@ -512,6 +523,25 @@ def r_status(h, body, pin_id):
         raise ApiError(400, "상태 값이 잘못됐어요.")
     db.set_pin_status(pin["id"], status)
     return {"ok": True, "status": status}
+
+
+@route("POST", r"/api/pins/(\d+)/flag")
+def r_flag(h, body, pin_id):
+    """빨간 핀 표시를 끄거나 켜요 ([확인했어요] 버튼)."""
+    pin = _get_pin(pin_id)
+    flag = 1 if body.get("flag") else 0
+    if (pin.get("flag") or 0) != flag:
+        db.set_pin_flag(pin["id"], flag)
+    return {"ok": True, "flag": flag}
+
+
+@route("POST", r"/api/docs/([0-9a-f]+)/review")
+def r_review(h, body, doc_id):
+    if not db.get_document(doc_id):
+        raise ApiError(404, "문서를 찾을 수 없어요.")
+    if not ai.running_review(doc_id) and not ai.review_targets(doc_id):
+        raise ApiError(400, "검토할 로컬 AI 답이 없어요.")
+    return {"job_id": ai.start_review(doc_id).id}
 
 
 @route("POST", r"/api/pins/(\d+)/delete")

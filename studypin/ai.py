@@ -1,4 +1,4 @@
-"""AI 연결: Claude Code(구독) 또는 Anthropic API(키).
+"""AI 연결: Claude Code(구독), Anthropic API(키), 또는 로컬 AI(LM Studio 등).
 
 질문 하나는 Job 하나로 돌아가요. 화면은 Job 상태를 주기적으로 읽어서
 답변이 써지는 모습을 실시간으로 보여줘요.
@@ -68,6 +68,26 @@ def _format_history(history: list[dict], limit: int = 20000) -> str:
     return text
 
 
+def conversation(msgs: list[dict]) -> list[dict]:
+    """AI에게 보낼 대화로 바꿔요.
+
+    Claude 검토 결과는 따로 보내지 않고, 고칠 필요가 있었던 경우만 원래 답 뒤에 고친 내용을 붙여요.
+    """
+    out: list[dict] = []
+    by_uid: dict[str, dict] = {}
+    for m in msgs:
+        if m.get("kind") == "review":
+            target = by_uid.get(m.get("review_of") or "")
+            if m.get("verdict") == "bad" and target is not None:
+                target["content"] += "\n\n[나중에 Claude가 검토해서 고친 내용]\n" + m["content"]
+            continue
+        c = dict(m)
+        out.append(c)
+        if c.get("uid"):
+            by_uid[c["uid"]] = c
+    return out
+
+
 class PinContext:
     """핀 하나에 대해 AI에게 보낼 자료 (페이지 이미지 + 텍스트)."""
 
@@ -107,7 +127,7 @@ class PinContext:
 class Job:
     def __init__(self, pin_id: int = 0, kind: str = "pin", doc_id: str | None = None):
         self.id = uuid.uuid4().hex[:16]
-        self.kind = kind  # "pin"(핀 답변) | "summary"(질문 요약 노트)
+        self.kind = kind  # "pin"(핀 답변) | "summary"(질문 요약 노트) | "review"(로컬 답 검토)
         self.pin_id = pin_id
         self.doc_id = doc_id
         self.status = "running"  # running | done | error | cancelled
@@ -120,12 +140,18 @@ class Job:
         self.proc: subprocess.Popen | None = None
         self.resp = None
         self.finished: float | None = None
+        self.model = ""  # 실제로 답한 모델 이름 (알 수 있을 때)
+        self.ai = ""  # 저장할 때 쓰는 "방식:모델" 이름
+        self.total = 0  # 검토: 검토할 답 수
+        self.done = 0  # 검토: 끝낸 수
+        self.bad = 0  # 검토: 이상한 답 수
 
     def snapshot(self) -> dict:
         return {
             "id": self.id, "kind": self.kind, "pin_id": self.pin_id, "doc_id": self.doc_id,
-            "status": self.status, "text": self.text, "note": self.note, "error": self.error,
-            "message_id": self.message_id, "note_id": self.note_id,
+            "status": self.status, "text": "" if self.kind == "review" else self.text, "note": self.note,
+            "error": self.error, "message_id": self.message_id, "note_id": self.note_id, "ai": self.ai,
+            "total": self.total, "done": self.done, "bad": self.bad,
         }
 
 
@@ -203,7 +229,7 @@ def _run_job(job: Job) -> None:
         path = library.resolve(pin["doc_id"])
         if not path:
             raise AIError("PDF 파일을 찾을 수 없어요. 파일이 옮겨졌거나 내용이 바뀌었을 수 있어요.")
-        msgs = db.list_messages(pin["id"])
+        msgs = conversation(db.list_messages(pin["id"]))
         if not msgs or msgs[-1]["role"] != "user":
             raise AIError("보낼 질문이 없어요.")
         settings = config.get()
@@ -212,8 +238,13 @@ def _run_job(job: Job) -> None:
         job.note = "답변을 기다리는 중…"
         if settings["backend"] == "api":
             text = run_api(job, settings, ctx, msgs)
+            job.ai = "api:" + (settings.get("api_model") or config.API_MODELS[0])
+        elif settings["backend"] == "local":
+            text = run_local(job, settings, ctx, msgs)
+            job.ai = "local:" + job.model
         else:
             text = run_claude_code(job, settings, ctx, pin, msgs)
+            job.ai = "claude_code:" + (job.model or (settings.get("claude_model") or "").strip())
         text = (text or "").strip()
         if job.cancelled:
             if not text:
@@ -222,7 +253,7 @@ def _run_job(job: Job) -> None:
             text += "\n\n*(답변을 중간에 멈췄어요)*"
         if not text:
             raise AIError("빈 답변을 받았어요. 다시 시도해 주세요.")
-        job.message_id = db.add_message(pin["id"], "assistant", text)
+        job.message_id = db.add_message(pin["id"], "assistant", text, ai=job.ai)
         job.text = text
         job.status = "done"
     except AIError as e:
@@ -388,6 +419,8 @@ def _invoke_claude(job: Job, cmd: list[str], payload: bytes) -> _CCResult:
             et = ev.get("type")
             if ev.get("session_id"):
                 session_id = ev["session_id"]
+            if et == "system" and isinstance(ev.get("model"), str):
+                job.model = ev["model"]
             if et == "stream_event":
                 e = ev.get("event") or {}
                 t = e.get("type")
@@ -635,6 +668,125 @@ def _api_stream(job: Job, key: str, body: dict) -> str:
     return text
 
 
+# ---------------------------------------------------------------- 로컬 AI (OpenAI 호환)
+
+LOCAL_TIMEOUT = 600  # 로컬 모델은 첫 답이 느릴 수 있어요
+LOCAL_DOWN_MSG = ("로컬 AI 서버에 연결하지 못했어요. LM Studio를 켜고 [Developer] 탭에서 서버를 시작(Start Server)했는지, "
+                  "모델을 불러왔는지 확인해 주세요. ({})")
+
+
+def _local_get(settings: dict, path: str) -> dict:
+    try:
+        with urllib.request.urlopen(settings["local_url"] + path, timeout=10) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        raise AIError(LOCAL_DOWN_MSG.format(getattr(e, "reason", e)))
+
+
+def _local_model(settings: dict) -> str:
+    model = (settings.get("local_model") or "").strip()
+    if model:
+        return model
+    ids = [m.get("id", "") for m in _local_get(settings, "/models").get("data", [])]
+    ids = [i for i in ids if i and "embed" not in i.lower()]  # 임베딩 모델은 대화를 못 해요
+    if not ids:
+        raise AIError("로컬 AI 서버에 불러온 모델이 없어요. LM Studio에서 모델을 불러와 주세요.")
+    return ids[0]
+
+
+def _local_messages(settings: dict, ctx: PinContext, msgs: list[dict], with_image: bool) -> list[dict]:
+    out: list[dict] = [{"role": "system", "content": system_prompt(settings)}]
+    for m in _api_messages(ctx, msgs):
+        content = m["content"]
+        if isinstance(content, list):
+            parts = []
+            for c in content:
+                if c["type"] == "text":
+                    parts.append({"type": "text", "text": c["text"]})
+                elif with_image:
+                    parts.append({"type": "image_url",
+                                  "image_url": {"url": "data:image/png;base64," + c["source"]["data"]}})
+            content = parts if with_image else "\n\n".join(p["text"] for p in parts)
+        out.append({"role": m["role"], "content": content})
+    return out
+
+
+def run_local(job: Job, settings: dict, ctx: PinContext, msgs: list[dict]) -> str:
+    try:
+        return _local_chat(job, settings, _local_messages(settings, ctx, msgs, True))
+    except AIError as e:
+        if job.cancelled or job.text or not getattr(e, "bad_request", False):
+            raise
+    # 이미지를 못 읽는 모델이면 글자만 보내요
+    job.note = "이 모델은 그림을 못 읽어서 글자만 보내는 중…"
+    return _local_chat(job, settings, _local_messages(settings, ctx, msgs, False))
+
+
+def _local_chat(job: Job, settings: dict, messages: list[dict], max_tokens: int = 6000) -> str:
+    body = {"model": _local_model(settings), "messages": messages, "max_tokens": max_tokens,
+            "temperature": 0.3, "stream": True}
+    job.model = body["model"]
+    req = urllib.request.Request(settings["local_url"] + "/chat/completions",
+                                 data=json.dumps(body).encode("utf-8"), method="POST",
+                                 headers={"content-type": "application/json", "authorization": "Bearer local"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=LOCAL_TIMEOUT)
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace"))
+            err = data.get("error")
+            detail = err.get("message", "") if isinstance(err, dict) else str(err or "")
+        except Exception:
+            pass
+        err = AIError(f"로컬 AI 오류 ({e.code}): {detail or e.reason}")
+        err.bad_request = e.code == 400
+        raise err
+    except (urllib.error.URLError, OSError) as e:
+        raise AIError(LOCAL_DOWN_MSG.format(getattr(e, "reason", e)))
+    job.resp = resp
+    text = ""
+    in_think = False
+    try:
+        for raw in resp:
+            if job.cancelled:
+                break
+            line = raw.decode("utf-8", "replace").strip()
+            if not line.startswith("data:"):
+                continue
+            payload = line[5:].strip()
+            if payload == "[DONE]":
+                break
+            try:
+                data = json.loads(payload)
+            except ValueError:
+                continue
+            if data.get("error"):
+                raise AIError("로컬 AI 오류: " + str(data["error"]))
+            for ch in data.get("choices") or []:
+                piece = (ch.get("delta") or {}).get("content") or ""
+                if piece:
+                    text += piece
+                    # 생각 과정(<think>…</think>)은 화면에 보여주지 않아요
+                    shown = re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).lstrip()
+                    in_think = "<think>" in text and "</think>" not in text
+                    job.text = shown
+                    job.note = "생각하는 중…" if in_think else ""
+    except AIError:
+        raise
+    except Exception as e:
+        if not job.cancelled:
+            if text:
+                return job.text + "\n\n*(연결이 끊겨 답변이 중간에 멈췄어요)*"
+            raise AIError(f"답변을 받는 중에 연결이 끊겼어요: {e}")
+    finally:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    return re.sub(r"<think>.*?(</think>|$)", "", text, flags=re.S).strip()
+
+
 # ---------------------------------------------------------------- 질문 요약 노트
 
 SUMMARY_PROMPT = """너는 학생의 학습 코치야. 아래는 학생이 한 교안을 공부하면서 페이지 곳곳에 핀을 찍고
@@ -670,7 +822,7 @@ def _clip(text: str, limit: int) -> str:
 def _qa_pairs(msgs: list[dict]) -> list[list]:
     """메시지를 [질문, 답(없으면 None)] 쌍으로 묶어요."""
     pairs: list[list] = []
-    for m in msgs:
+    for m in conversation(msgs):
         if m["role"] == "user":
             pairs.append([m["content"], None])
         elif pairs:
@@ -768,6 +920,9 @@ def _run_summary_job(job: Job) -> None:
         job.note = "요약 노트를 쓰는 중…"
         if settings["backend"] == "api":
             text = _summary_api(job, settings, text_in)
+        elif settings["backend"] == "local":
+            text = _local_chat(job, settings, [{"role": "system", "content": SUMMARY_PROMPT},
+                                               {"role": "user", "content": text_in}])
         else:
             text = _summary_claude(job, settings, text_in)
         text = (text or "").strip()
@@ -829,12 +984,205 @@ def _summary_api(job: Job, settings: dict, text_in: str) -> str:
     return _api_stream(job, _api_key(settings), body)
 
 
+# ---------------------------------------------------------------- 로컬 AI 답 검토
+
+REVIEW_PROMPT = """너는 대학 강의 교안을 잘 아는 검토자야. 작은 로컬 AI 튜터가 학생의 질문에 한 답을 검토해.
+함께 주어지는 페이지 이미지에서 빨간 원이 학생이 핀을 찍은 곳이야.
+
+판단 기준:
+- "고칠 필요 있음": 내용이 틀렸거나, 질문의 핵심에 답하지 않았거나, 중요한 내용이 빠져서 학생이 잘못 이해할 수 있는 경우.
+- "괜찮음": 핵심이 맞으면 표현이 조금 어색하거나 덜 자세해도 괜찮음으로 봐. 사소한 흠으로 고칠 필요 있음이라고 하지 마.
+
+출력 형식 (꼭 지켜):
+첫 줄에 정확히 "판정: 괜찮음" 또는 "판정: 고칠 필요 있음" 만 써.
+- 괜찮음이면 다음 줄에 한 문장으로 짧게 평해.
+- 고칠 필요 있음이면 다음 두 부분을 써:
+  **틀린 부분**
+  - 무엇이 왜 틀렸는지 목록으로 짧게
+  **고친 답**
+  학생에게 바로 보여 줄 완성된 답. 쉬운 말, 짧은 문단과 목록, 한국어 존댓말.
+
+수식은 LaTeX($...$, \\frac 같은 것)를 쓰지 말고 일반 텍스트와 유니코드 기호로 써."""
+
+REVIEW_OK_DEFAULT = "핵심이 맞아요."
+
+_review_jobs: dict[str, str] = {}  # 문서 id -> 진행 중인 검토 작업 id
+
+
+def review_targets(doc_id: str) -> list[tuple[dict, dict]]:
+    """아직 검토하지 않은 로컬 AI 답 (핀, 메시지) 목록. 페이지, 핀 번호, 시간 순서예요."""
+    out = []
+    for pin in db.list_pins(doc_id):
+        if not pin.get("unreviewed"):
+            continue
+        msgs = db.list_messages(pin["id"])
+        done = {m.get("review_of") for m in msgs if m.get("kind") == "review"}
+        for m in msgs:
+            if (m["role"] == "assistant" and not m.get("kind") and (m.get("ai") or "").startswith("local:")
+                    and m.get("uid") not in done):
+                out.append((pin, m))
+    return out
+
+
+def start_review(doc_id: str) -> Job:
+    """문서의 로컬 AI 답을 Claude로 검토해요. 이미 진행 중이면 그 작업을 돌려줘요."""
+    with _jobs_lock:
+        jid = _review_jobs.get(doc_id)
+        if jid and jid in _jobs and _jobs[jid].status == "running":
+            return _jobs[jid]
+        job = Job(0, kind="review", doc_id=doc_id)
+        _jobs[job.id] = job
+        _review_jobs[doc_id] = job.id
+    threading.Thread(target=_run_review_job, args=(job,), daemon=True).start()
+    _cleanup()
+    return job
+
+
+def running_review(doc_id: str) -> Job | None:
+    jid = _review_jobs.get(doc_id)
+    job = _jobs.get(jid) if jid else None
+    return job if job and job.status == "running" else None
+
+
+def _review_input(ctx: PinContext, msgs: list[dict], target: dict) -> str:
+    idx = next(i for i, m in enumerate(msgs) if m["id"] == target["id"])
+    before = conversation(msgs[:idx])
+    question: list[str] = []
+    while before and before[-1]["role"] == "user":
+        question.insert(0, before.pop()["content"])
+    parts = [ctx.header]
+    if before:
+        parts.append("[이 질문 전에 나눈 대화]\n" + _format_history(before))
+    parts.append("[학생 질문]\n" + ("\n\n".join(question) or "(질문 없음)"))
+    parts.append("[검토할 튜터의 답]\n" + target["content"])
+    return "\n\n".join(parts)
+
+
+def parse_review(text: str) -> tuple[str, str]:
+    """Claude의 검토 글을 ("ok" | "bad", 보여 줄 내용)으로 나눠요."""
+    text = (text or "").strip()
+    m = re.search(r"\**\s*판정\s*[:：]\s*\**\s*(괜찮음|고칠\s*필요\s*있음)\s*\**[^\n]*\n?", text)
+    if m:
+        verdict = "ok" if m.group(1) == "괜찮음" else "bad"
+        body = (text[:m.start()] + text[m.end():]).strip()
+    else:
+        verdict = "bad" if "고친 답" in text else "ok"
+        body = text
+    if verdict == "ok" and not body:
+        body = REVIEW_OK_DEFAULT
+    return verdict, body
+
+
+def _reviewer(settings: dict):
+    """검토에 쓸 Claude를 골라요: API 방식을 쓰고 있으면 API, 아니면 Claude Code, 그것도 없으면 API 키."""
+    key = (settings.get("api_key") or "").strip()
+    exe = find_claude(settings.get("claude_path", ""))
+    if settings.get("backend") == "api" and key or (not exe and key):
+        model = settings.get("api_model") or config.API_MODELS[0]
+
+        def call_api(job: Job, ctx: PinContext, text: str) -> tuple[str, str]:
+            body = {"model": model, "max_tokens": 4096, "system": REVIEW_PROMPT, "stream": True,
+                    "messages": [{"role": "user", "content": [ctx.image_block(), {"type": "text", "text": text}]}]}
+            return _api_stream(job, key, body), "api:" + model
+        return call_api
+    if exe:
+        def call_cc(job: Job, ctx: PinContext, text: str) -> tuple[str, str]:
+            res = _call_claude(job, exe, settings, [ctx.image_block(), {"type": "text", "text": text}],
+                               ["--no-session-persistence"], system_text=REVIEW_PROMPT)
+            if res.cancelled:
+                return "", ""
+            if not res.ok:
+                if res.unknown_option:
+                    raise AIError(f"설치된 Claude Code가 '{res.unknown_option}' 옵션을 지원하지 않아요. "
+                                  "claude update 로 업데이트해 주세요.")
+                raise AIError(res.error or "Claude Code에서 알 수 없는 오류가 났어요.")
+            return res.text, "claude_code:" + (job.model or (settings.get("claude_model") or "").strip())
+        return call_cc
+    raise AIError("검토하려면 Claude가 필요해요. Claude Code를 설치하고 로그인하거나, 설정에 API 키를 넣어 주세요.")
+
+
+def _run_review_job(job: Job) -> None:
+    try:
+        settings = config.get()
+        call = _reviewer(settings)
+        targets = review_targets(job.doc_id)
+        job.total = len(targets)
+        if not targets:
+            raise AIError("검토할 로컬 AI 답이 없어요.")
+        path = library.resolve(job.doc_id)
+        if not path:
+            raise AIError("PDF 파일을 찾을 수 없어요. 파일이 옮겨졌거나 내용이 바뀌었을 수 있어요.")
+        doc = db.get_document(job.doc_id)
+        for pin, target in targets:
+            if job.cancelled:
+                break
+            pin = db.get_pin(pin["id"])
+            if not pin or pin.get("deleted"):
+                job.total -= 1
+                continue
+            msgs = db.list_messages(pin["id"])
+            if any(m.get("review_of") == target["uid"] for m in msgs):  # 다른 기기에서 이미 검토했어요
+                job.total -= 1
+                continue
+            job.note = f"핀 {pin['num']} 검토하는 중… ({job.done + 1}/{job.total})"
+            ctx = PinContext(pin, doc, path)
+            job.text = ""
+            job.model = ""
+            text, ai_name = call(job, ctx, _review_input(ctx, msgs, target))
+            if job.cancelled:
+                break
+            if not (text or "").strip():
+                raise AIError("Claude에게서 빈 검토 결과를 받았어요.")
+            verdict, body = parse_review(text)
+            db.add_message(pin["id"], "assistant", body, ai=ai_name, kind="review", verdict=verdict,
+                           review_of=target["uid"])
+            db.clear_session(pin["id"])  # 다음 질문 때 고친 내용까지 함께 보내도록 새 대화로 시작해요
+            if verdict == "bad":
+                db.set_pin_flag(pin["id"], 1)
+                job.bad += 1
+            job.done += 1
+        job.status = "cancelled" if job.cancelled else "done"
+    except AIError as e:
+        if job.cancelled:
+            job.status = "cancelled"
+        else:
+            msg = str(e)
+            if job.done:
+                msg = f"{job.done}개는 검토해서 저장했고, 나머지는 하지 못했어요. 나중에 다시 누르면 남은 것만 검토해요.\n{msg}"
+            job.error = msg
+            job.status = "error"
+    except pdfdoc.PdfError as e:
+        job.error = str(e)
+        job.status = "error"
+    except Exception as e:
+        log.exception("검토 작업 실패")
+        job.error = f"예상하지 못한 오류가 났어요: {e}"
+        job.status = "error"
+    finally:
+        job.note = ""
+        job.text = ""
+        job.proc = None
+        job.resp = None
+        job.finished = time.time()
+        with _jobs_lock:
+            if _review_jobs.get(job.doc_id) == job.id:
+                del _review_jobs[job.doc_id]
+
+
 # ---------------------------------------------------------------- 연결 테스트
 
 TEST_PROMPT = "연결 테스트예요. '연결 성공'이라고만 답해 주세요."
 
 
 def test_connection(settings: dict) -> dict:
+    if settings.get("backend") == "local":
+        try:
+            model = _local_model(settings)
+            job = Job(0)
+            text = _local_chat(job, settings, [{"role": "user", "content": TEST_PROMPT}], max_tokens=1024)
+            return {"ok": True, "message": f"로컬 AI 연결 성공 ({model}): {text.strip()[:200]}"}
+        except AIError as e:
+            return {"ok": False, "message": str(e)}
     if settings.get("backend") == "api":
         key = (settings.get("api_key") or "").strip()
         if not key:
