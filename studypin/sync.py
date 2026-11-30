@@ -1,0 +1,826 @@
+"""기기 간 동기화: 진도, 핀, 대화, 요약 노트를 두 컴퓨터 사이에서 합쳐요.
+
+- 기준 컴퓨터(host, 맥미니)는 /sync/* 만 처리하는 별도 서버를 열어요.
+- 맞추기 컴퓨터(client, 그램)는 기준 컴퓨터가 보이면 주기적으로 접속해서 변경을 주고받아요.
+- 각 기기는 바뀐 행마다 자기 변경 카운터(rev)를 매기고, 상대의 rev를 어디까지 받았는지 기억해요.
+- 합치기 규칙은 멱등이라 같은 변경을 두 번 받아도 결과가 같아요.
+"""
+from __future__ import annotations
+
+import base64
+import hashlib
+import hmac
+import ipaddress
+import json
+import logging
+import re
+import secrets
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
+
+from . import ai, config, db
+
+log = logging.getLogger("studypin.sync")
+
+PROTOCOL = 1
+BATCH_LIMIT = 500  # 한 번에 보내는 최대 행 수
+MAX_ROUNDS = 20  # 한 번 동기화할 때 최대 주고받기 횟수
+MAX_BODY = 20 * 1024 * 1024  # 요청 본문 최대 크기
+CLOCK_SKEW = 300  # 허용하는 시계 차이 (초)
+HELLO_TIMEOUT = 2.0
+REQUEST_TIMEOUT = 15.0
+FIRST_DELAY = 10  # 앱 시작 후 첫 동기화까지
+INTERVAL = 60  # 평소 동기화 간격
+MAX_INTERVAL = 300  # 계속 실패할 때 최대 간격
+
+# 보내는 칸 (정수 id, path, session_* 은 보내지 않아요)
+_COLUMNS = {
+    "documents": "id, title, page_count, last_page, max_page, opened_at, progress_updated_at",
+    "pins": "uid, doc_id, page, x, y, status, title, deleted, created_at, updated_at, origin",
+    "messages": "uid, pin_uid, role, content, created_at, origin",
+    "notes": "uid, doc_id, content, pin_count, q_count, deleted, created_at, updated_at, origin",
+}
+_TABLES = tuple(_COLUMNS)
+_DOC_ID = re.compile(r"^[0-9a-f]{1,64}$")
+_UID = re.compile(r"^[0-9a-f]{32}$")
+
+
+class SyncError(Exception):
+    """kind: offline | auth | clock | setup | error"""
+
+    def __init__(self, kind: str, message: str):
+        super().__init__(message)
+        self.kind = kind
+        self.message = message
+
+
+# ================================================================== 키와 서명
+
+def generate_key() -> str:
+    """32바이트 랜덤 키를 base32로 바꿔 4글자씩 끊어 보여 줘요 (예: K7QX-…)."""
+    raw = base64.b32encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
+    return "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+
+
+def normalize_key(key: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]", "", key or "").upper()
+
+
+def valid_key(key: str) -> bool:
+    k = normalize_key(key)
+    return len(k) == 52 and re.fullmatch(r"[A-Z2-7]+", k) is not None
+
+
+def format_key(key: str) -> str:
+    k = normalize_key(key)
+    return "-".join(k[i:i + 4] for i in range(0, len(k), 4))
+
+
+def sign(key: str, method: str, path: str, ts: str, body: bytes, nonce: str = "") -> str:
+    """같은 초에 같은 요청을 두 번 보내도 서명이 달라지도록 매번 새 nonce를 함께 서명해요."""
+    msg = f"{method}\n{path}\n{ts}\n{nonce}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
+    return hmac.new(normalize_key(key).encode("ascii"), msg, hashlib.sha256).hexdigest()
+
+
+def sign_response(key: str, req_sig: str, body: bytes) -> str:
+    """응답에도 서명해서, 다른 기기가 기준 컴퓨터인 척 가짜 데이터를 보내지 못하게 해요."""
+    msg = f"RESP\n{req_sig}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
+    return hmac.new(normalize_key(key).encode("ascii"), msg, hashlib.sha256).hexdigest()
+
+
+def device_name() -> str:
+    return config.get().get("device_name") or socket.gethostname().split(".")[0] or "StudyPin"
+
+
+# ================================================================== 변경 묶음 만들기
+
+def changes_since(since: int, limit: int = BATCH_LIMIT) -> dict:
+    """rev > since 인 행을 rev 순으로 최대 limit개 모아요.
+
+    표마다 따로 자르면 rev가 건너뛰어 빠지는 행이 생기니까, 모든 표를 합쳐 rev 순으로 자른 뒤
+    그 안의 최대 rev를 묶음의 rev로 돌려줘요.
+    """
+    since = max(0, int(since or 0))
+    with db._lock:
+        cand: list[tuple[int, str, dict]] = []
+        for table in _TABLES:
+            rows = db.query(
+                f"SELECT {_COLUMNS[table]}, rev FROM {table} WHERE rev > ? ORDER BY rev LIMIT ?",
+                (since, limit + 1),
+            )
+            cand.extend((r.pop("rev"), table, r) for r in rows)
+    cand.sort(key=lambda c: c[0])
+    has_more = len(cand) > limit
+    taken = cand[:limit]
+    out: dict = {
+        "device_id": db.device_id(), "device_name": device_name(),
+        "rev": taken[-1][0] if taken else since, "has_more": has_more,
+    }
+    for table in _TABLES:
+        out[table] = []
+    for _rev, table, row in taken:
+        out[table].append(row)
+    return out
+
+
+def batch_size(batch: dict) -> int:
+    return sum(len(batch.get(t) or []) for t in _TABLES)
+
+
+# ================================================================== 받은 변경 합치기
+
+def _num(v, default=0.0) -> float:
+    if v is None:
+        return default
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        raise ValueError("숫자가 아니에요")
+    return float(v)
+
+
+def _int(v, default=0) -> int:
+    return int(_num(v, default))
+
+
+def _str(v, limit: int = 2_000_000) -> str:
+    if v is None:
+        return ""
+    if not isinstance(v, str):
+        raise ValueError("글자가 아니에요")
+    return v[:limit]
+
+
+def _uid(v) -> str:
+    if not isinstance(v, str) or not _UID.match(v):
+        raise ValueError("uid가 잘못됐어요")
+    return v
+
+
+def _doc(v) -> str:
+    if not isinstance(v, str) or not _DOC_ID.match(v):
+        raise ValueError("문서 id가 잘못됐어요")
+    return v
+
+
+def _apply_document(d: dict) -> bool:
+    doc_id = _doc(d.get("id"))
+    max_page = max(0, _int(d.get("max_page")))
+    last_page = max(0, _int(d.get("last_page")))
+    pu = _num(d.get("progress_updated_at"))
+    opened = d.get("opened_at")
+    opened = _num(opened) if opened is not None else None
+    page_count = max(0, _int(d.get("page_count")))
+    local = db.get_document(doc_id)
+    if local is None:
+        # 이 기기에 아직 PDF가 없어도 진도는 저장해 둬요 (path는 비워 둬요)
+        db.execute(
+            "INSERT INTO documents(id, path, title, page_count, last_page, max_page, opened_at, created_at, "
+            "progress_updated_at, rev) VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (doc_id, None, _str(d.get("title"), 300), page_count, last_page, max_page, opened, time.time(), pu,
+             db.next_rev()),
+        )
+        return True
+    upd: dict = {}
+    if max_page > (local["max_page"] or 0):
+        upd["max_page"] = max_page
+    if pu > (local["progress_updated_at"] or 0):
+        upd["last_page"] = last_page
+        upd["progress_updated_at"] = pu
+        if opened is not None:
+            upd["opened_at"] = opened
+    if page_count and not local["page_count"]:
+        upd["page_count"] = page_count
+    if not upd:
+        return False
+    sets = ", ".join(f"{k}=?" for k in upd)
+    db.execute(f"UPDATE documents SET {sets}, rev=? WHERE id=?", (*upd.values(), db.next_rev(), doc_id))
+    return True
+
+
+def _apply_pin(p: dict, deleted_ids: list) -> bool:
+    uid = _uid(p.get("uid"))
+    status = p.get("status") if p.get("status") in ("open", "resolved") else "open"
+    deleted = 1 if p.get("deleted") else 0
+    title = _str(p.get("title"), 500)
+    updated = _num(p.get("updated_at"))
+    origin = _str(p.get("origin"), 64)
+    local = db.get_pin_by_uid(uid)
+    if local is None:
+        doc_id = _doc(p.get("doc_id"))
+        n = db.one("SELECT COALESCE(MAX(num), 0) + 1 AS n FROM pins WHERE doc_id=?", (doc_id,))["n"]
+        db.execute(
+            "INSERT INTO pins(doc_id, num, page, x, y, status, title, created_at, updated_at, uid, rev, deleted, origin) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (doc_id, n, max(0, _int(p.get("page"))), min(1.0, max(0.0, _num(p.get("x")))),
+             min(1.0, max(0.0, _num(p.get("y")))), status, title, _num(p.get("created_at"), updated), updated,
+             uid, db.next_rev(), deleted, origin),
+        )
+        return True
+    # 상태, 제목은 더 나중에 바뀐 쪽을 따라요 (LWW). 삭제는 한 번 되면 되돌리지 않아요.
+    new = {
+        "status": local["status"], "title": local["title"], "updated_at": local["updated_at"],
+        "origin": local["origin"], "deleted": max(local["deleted"] or 0, deleted),
+    }
+    if (updated, origin) > (local["updated_at"] or 0, local["origin"] or ""):
+        new.update(status=status, title=title, updated_at=updated, origin=origin)
+    if all(new[k] == local[k] for k in new):
+        return False
+    db.execute(
+        "UPDATE pins SET status=?, title=?, updated_at=?, origin=?, deleted=?, rev=? WHERE id=?",
+        (new["status"], new["title"], new["updated_at"], new["origin"], new["deleted"], db.next_rev(), local["id"]),
+    )
+    if new["deleted"] and not local["deleted"]:
+        db.clear_session(local["id"])
+        deleted_ids.append(local["id"])
+    return True
+
+
+def _apply_message(m: dict, touched_pins: set) -> str:
+    """돌려주는 값: 'added' | 'exists' | 'pending'"""
+    uid = _uid(m.get("uid"))
+    pin_uid = _uid(m.get("pin_uid"))
+    if db.one("SELECT 1 AS x FROM messages WHERE uid=?", (uid,)):
+        return "exists"
+    pin = db.get_pin_by_uid(pin_uid)
+    if pin is None:
+        return "pending"
+    role = m.get("role") if m.get("role") in ("user", "assistant") else "user"
+    db.execute(
+        "INSERT INTO messages(pin_id, role, content, created_at, uid, pin_uid, rev, origin) VALUES(?,?,?,?,?,?,?,?)",
+        (pin["id"], role, _str(m.get("content")), _num(m.get("created_at"), time.time()), uid, pin_uid,
+         db.next_rev(), _str(m.get("origin"), 64)),
+    )
+    touched_pins.add(pin["id"])
+    return "added"
+
+
+def _apply_note(n: dict) -> bool:
+    uid = _uid(n.get("uid"))
+    deleted = 1 if n.get("deleted") else 0
+    updated = _num(n.get("updated_at"))
+    local = db.one("SELECT id, deleted, updated_at FROM notes WHERE uid=?", (uid,))
+    if local is None:
+        created = _num(n.get("created_at"), updated)
+        db.execute(
+            "INSERT INTO notes(doc_id, content, pin_count, q_count, created_at, updated_at, uid, rev, deleted, origin) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            (_doc(n.get("doc_id")), _str(n.get("content")), _int(n.get("pin_count")), _int(n.get("q_count")),
+             created, updated or created, uid, db.next_rev(), deleted, _str(n.get("origin"), 64)),
+        )
+        return True
+    if deleted and not local["deleted"]:
+        db.execute("UPDATE notes SET deleted=1, updated_at=?, rev=? WHERE id=?",
+                   (max(updated, local["updated_at"] or 0), db.next_rev(), local["id"]))
+        return True
+    return False
+
+
+def apply_changes(batch: dict) -> dict:
+    """받은 변경 묶음을 한 트랜잭션에서 합쳐요. 반영된 행 수를 돌려줘요."""
+    if not isinstance(batch, dict):
+        raise SyncError("error", "변경 묶음 형식이 잘못됐어요.")
+    applied = 0
+    deleted_ids: list[int] = []
+    touched: set[int] = set()
+
+    def rows(table):
+        v = batch.get(table) or []
+        return [r for r in v if isinstance(r, dict)] if isinstance(v, list) else []
+
+    def safe(fn, row, *args):
+        try:
+            return fn(row, *args)
+        except (ValueError, TypeError, KeyError) as e:
+            log.warning("받은 %s 행을 건너뛰었어요: %s", fn.__name__, e)
+            return None
+
+    with db.transaction():
+        for d in rows("documents"):
+            applied += bool(safe(_apply_document, d))
+        for p in rows("pins"):
+            applied += bool(safe(_apply_pin, p, deleted_ids))
+        for m in rows("messages"):
+            r = safe(_apply_message, m, touched)
+            if r == "added":
+                applied += 1
+            elif r == "pending":
+                db.execute("INSERT OR REPLACE INTO sync_pending(uid, data, added) VALUES(?,?,?)",
+                           (m["uid"], json.dumps(m, ensure_ascii=False), time.time()))
+        # 전에 핀이 없어서 보류한 메시지를 다시 시도해요
+        for row in db.query("SELECT uid, data FROM sync_pending"):
+            try:
+                r = _apply_message(json.loads(row["data"]), touched)
+            except (ValueError, TypeError, KeyError):
+                r = "exists"  # 고칠 수 없는 행은 버려요
+            if r == "added":
+                applied += 1
+            if r != "pending":
+                db.execute("DELETE FROM sync_pending WHERE uid=?", (row["uid"],))
+        for n in rows("notes"):
+            applied += bool(safe(_apply_note, n))
+        # 다른 기기의 대화가 끼어든 핀은 다음 질문 때 이전 대화를 함께 보내는 새 세션으로 시작해요
+        for pin_id in touched:
+            db.clear_session(pin_id)
+        if applied:
+            db.bump_data_version()
+    for pin_id in deleted_ids:
+        _cleanup_deleted_pin(pin_id)
+    return {"applied": applied}
+
+
+def _cleanup_deleted_pin(pin_id: int) -> None:
+    job = ai.running_job(pin_id)
+    if job:
+        ai.cancel_job(job.id)
+    for f in config.PIN_IMG_DIR.glob(f"pin_{pin_id}_*.png"):
+        try:
+            f.unlink()
+        except OSError:
+            pass
+
+
+# ================================================================== 상태
+
+_status_lock = threading.RLock()
+_status: dict = {
+    "state": "off",  # off | idle | syncing | ok | offline | auth | clock | setup | error
+    "message": "",
+    "last_sync": None,
+    "last_attempt": None,
+    "recv": 0,
+    "sent": 0,
+    "peer_name": "",
+    "syncing": False,
+}
+
+
+def _set_status(**kw) -> None:
+    with _status_lock:
+        _status.update(kw)
+
+
+def status() -> dict:
+    s = config.get()
+    role = s.get("sync_role", "off")
+    with _status_lock:
+        out = dict(_status)
+    out.update(role=role, device_id=db.device_id(), device_name=device_name(), data_version=db.data_version(),
+               key_set=bool(s.get("sync_key")))
+    if role == "host":
+        peers = [{"name": p["name"] or "이름 없는 기기", "last_sync": p["last_sync"]} for p in db.list_peers()]
+        last = max((p["last_sync"] or 0 for p in peers), default=0) or None
+        out.update(
+            listening=_host is not None, port=s.get("sync_port"), addresses=local_addresses(),
+            hostname=local_hostname(), peers=peers, last_sync=last,
+        )
+        if _host is None:
+            out.update(state="error", message=_host_error or "동기화 서버를 열지 못했어요.")
+        elif not s.get("sync_key"):
+            out.update(state="setup", message="동기화 키를 만들어 주세요.")
+        else:
+            out.update(state="ok" if last else "idle",
+                       message="다른 기기가 접속하기를 기다리는 중이에요." if not last else "")
+    elif role == "off":
+        out.update(state="off", message="동기화가 꺼져 있어요.")
+    return out
+
+
+# ================================================================== 주소
+
+def local_addresses() -> list[str]:
+    """이 컴퓨터의 사설 IP 목록 (같은 와이파이의 다른 기기가 접속할 주소)."""
+    ips: list[str] = []
+
+    def add(ip):
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            return
+        if a.version == 4 and a.is_private and not a.is_loopback and not a.is_link_local and ip not in ips:
+            ips.append(ip)
+
+    try:  # 기본 경로로 나가는 주소 (실제로 패킷을 보내지는 않아요)
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            s.connect(("10.255.255.255", 1))
+            add(s.getsockname()[0])
+        finally:
+            s.close()
+    except OSError:
+        pass
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            add(info[4][0])
+    except OSError:
+        pass
+    return ips
+
+
+def local_hostname() -> str:
+    name = ""
+    if sys.platform == "darwin":
+        try:
+            name = subprocess.run(["scutil", "--get", "LocalHostName"], capture_output=True, text=True,
+                                  timeout=3).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            name = ""
+    if not name:
+        name = socket.gethostname().split(".")[0]
+    return f"{name}.local" if name else ""
+
+
+def parse_host(text: str, default_port: int) -> tuple[str, int]:
+    """'192.168.0.23', '192.168.0.23:47321', '맥미니.local', 'http://…' 를 모두 받아요."""
+    t = (text or "").strip()
+    t = re.sub(r"^[a-zA-Z]+://", "", t).split("/", 1)[0].strip()
+    if not t:
+        raise SyncError("setup", "기준 컴퓨터 주소를 입력해 주세요.")
+    host, port = t, default_port
+    if t.startswith("["):  # [IPv6]:port
+        end = t.find("]")
+        host = t[1:end]
+        rest = t[end + 1:]
+        if rest.startswith(":"):
+            port = rest[1:]
+    elif t.count(":") == 1:
+        host, port = t.split(":")
+    try:
+        port = int(port)
+    except ValueError:
+        raise SyncError("setup", "주소의 포트 번호가 잘못됐어요.")
+    if not 1 <= port <= 65535 or not host:
+        raise SyncError("setup", "기준 컴퓨터 주소가 잘못됐어요.")
+    return host, port
+
+
+# ================================================================== 기준 컴퓨터 (host)
+
+_host: ThreadingHTTPServer | None = None
+_host_port = 0
+_host_error = ""
+_host_lock = threading.RLock()
+_exchange_lock = threading.Lock()
+_seen_sigs: dict[str, float] = {}
+_seen_lock = threading.Lock()
+
+
+class _HostHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "StudyPinSync"
+    timeout = 60  # 느린 연결이 서버를 붙잡지 않게
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def do_GET(self):
+        self._handle("GET")
+
+    def do_POST(self):
+        self._handle("POST")
+
+    def do_PUT(self):
+        self._handle("PUT")
+
+    def do_DELETE(self):
+        self._handle("DELETE")
+
+    def do_HEAD(self):
+        self._handle("HEAD")
+
+    def _reply(self, status: int, obj: dict, req_sig: str = "", key: str = ""):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if req_sig and key:
+            self.send_header("X-SP-Sign", sign_response(key, req_sig, data))
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def _handle(self, method: str):
+        try:
+            path = urlparse(self.path).path
+            route = {("GET", "/sync/hello"): _host_hello, ("POST", "/sync/exchange"): _host_exchange}.get((method, path))
+            if route is None:  # 화면 API와 페이지 이미지는 절대 내보내지 않아요
+                self.close_connection = True
+                return self._reply(404, {"error": "not found"})
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY:
+                self.close_connection = True
+                return self._reply(413, {"error": "too large"})
+            body = self.rfile.read(length) if length else b""
+            key = config.get().get("sync_key") or ""
+            dev = self.headers.get("X-SP-Device") or ""
+            ts = self.headers.get("X-SP-Time") or ""
+            nonce = self.headers.get("X-SP-Nonce") or ""
+            sig = (self.headers.get("X-SP-Sign") or "").lower()
+            if not key or not dev or not ts.isdigit() or not sig or not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
+                return self._reply(401, {"error": "unauthorized"})
+            if not hmac.compare_digest(sign(key, method, path, ts, body, nonce), sig):
+                return self._reply(401, {"error": "unauthorized"})
+            now = time.time()
+            if abs(now - int(ts)) > CLOCK_SKEW:
+                return self._reply(403, {"error": "clock", "server_time": now})
+            with _seen_lock:
+                for s, exp in list(_seen_sigs.items()):
+                    if exp < now:
+                        del _seen_sigs[s]
+                if sig in _seen_sigs:  # 같은 요청을 다시 보내는 재사용 공격
+                    return self._reply(401, {"error": "unauthorized"})
+                _seen_sigs[sig] = now + CLOCK_SKEW * 2 + 60
+            try:
+                req = json.loads(body.decode("utf-8")) if body else {}
+            except ValueError:
+                return self._reply(400, {"error": "bad request"}, sig, key)
+            if not isinstance(req, dict):
+                return self._reply(400, {"error": "bad request"}, sig, key)
+            result = route(dev, req)
+            self._reply(200, result, sig, key)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, socket.timeout):
+            pass
+        except Exception as e:
+            log.exception("동기화 요청 처리 실패")
+            try:
+                self._reply(500, {"error": f"기준 컴퓨터에서 오류가 났어요: {e}"})
+            except Exception:
+                pass
+
+
+def _host_hello(dev: str, req: dict) -> dict:
+    return {"device_id": db.device_id(), "device_name": device_name(), "app_version": config.APP_VERSION,
+            "protocol": PROTOCOL, "rev": db.current_rev(), "time": time.time()}
+
+
+def _host_exchange(dev: str, req: dict) -> dict:
+    peer_id = str(req.get("from") or "")
+    if peer_id != dev or not _UID.match(peer_id):
+        raise SyncError("error", "보낸 기기 정보가 잘못됐어요.")
+    changes = req.get("changes") or {}
+    since = max(0, int(req.get("since") or 0))
+    with _exchange_lock:
+        res = apply_changes(changes)
+        out = changes_since(since)
+        db.save_peer(peer_id, name=str(req.get("from_name") or "")[:40], recv_rev=int(changes.get("rev") or 0),
+                     sent_rev=since, last_sync=time.time(), last_error=None)
+    _set_status(last_sync=time.time(), recv=res["applied"], peer_name=str(req.get("from_name") or ""))
+    return {"device_id": db.device_id(), "device_name": device_name(), "changes": out,
+            "ack_rev": int(changes.get("rev") or 0), "applied": res["applied"]}
+
+
+class _DualStackServer(ThreadingHTTPServer):
+    """IPv4와 IPv6를 함께 받아요 (맥미니.local 이 IPv6로 풀려도 접속되게)."""
+    address_family = socket.AF_INET6
+    daemon_threads = True
+
+    def server_bind(self):
+        try:
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+        except (OSError, AttributeError):
+            pass
+        super().server_bind()
+
+
+class _V4Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+
+def start_host(port: int) -> None:
+    global _host, _host_port, _host_error
+    with _host_lock:
+        if _host is not None and _host_port == port:
+            return
+        stop_host()
+        try:
+            try:
+                srv = _DualStackServer(("::", port), _HostHandler)
+            except OSError:
+                srv = _V4Server(("0.0.0.0", port), _HostHandler)
+        except OSError as e:
+            _host_error = f"포트 {port}를 열지 못했어요. 다른 프로그램이 쓰고 있을 수 있어요. ({e})"
+            log.warning("동기화 서버 시작 실패: %s", e)
+            return
+        _host, _host_port, _host_error = srv, port, ""
+        threading.Thread(target=srv.serve_forever, name="sync-host", daemon=True).start()
+        log.info("동기화 서버를 열었어요: 포트 %s", port)
+
+
+def stop_host() -> None:
+    global _host, _host_port
+    with _host_lock:
+        if _host is None:
+            return
+        try:
+            _host.shutdown()
+            _host.server_close()
+        except Exception:
+            log.exception("동기화 서버 종료 실패")
+        _host, _host_port = None, 0
+        log.info("동기화 서버를 닫았어요")
+
+
+# ================================================================== 맞추기 컴퓨터 (client)
+
+_opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # 집 와이파이 안이라 프록시를 쓰지 않아요
+_client_lock = threading.Lock()
+
+
+def _request(host: str, port: int, key: str, method: str, path: str, obj: dict | None, timeout: float) -> dict:
+    body = json.dumps(obj, ensure_ascii=False).encode("utf-8") if obj is not None else b""
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    sig = sign(key, method, path, ts, body, nonce)
+    netloc = f"[{host}]" if ":" in host else host
+    req = urllib.request.Request(
+        f"http://{netloc}:{port}{path}", data=body if method == "POST" else None, method=method,
+        headers={"Content-Type": "application/json", "X-SP-Device": db.device_id(), "X-SP-Time": ts,
+                 "X-SP-Nonce": nonce, "X-SP-Sign": sig},
+    )
+    try:
+        with _opener.open(req, timeout=timeout) as resp:
+            data = resp.read(MAX_BODY + 1)
+            rsig = resp.headers.get("X-SP-Sign") or ""
+    except urllib.error.HTTPError as e:
+        try:
+            info = json.loads(e.read(65536).decode("utf-8"))
+        except Exception:
+            info = {}
+        if e.code == 401:
+            raise SyncError("auth", "동기화 키가 맞지 않아요.")
+        if e.code == 403 and info.get("error") == "clock":
+            diff = abs(time.time() - float(info.get("server_time") or 0))
+            raise SyncError("clock", f"두 컴퓨터의 시계를 맞춰 주세요. (차이 약 {int(diff // 60)}분)")
+        if e.code == 404:
+            raise SyncError("error", "그 주소에는 StudyPin 동기화가 없어요. 주소와 포트를 확인해 주세요.")
+        raise SyncError("error", info.get("error") or f"기준 컴퓨터가 오류를 돌려줬어요 ({e.code}).")
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError):
+        raise SyncError("offline", "기준 컴퓨터에 연결되지 않음")
+    if not hmac.compare_digest(sign_response(key, sig, data), rsig.lower()):
+        raise SyncError("auth", "기준 컴퓨터의 응답을 확인하지 못했어요. 동기화 키를 확인해 주세요.")
+    try:
+        out = json.loads(data.decode("utf-8"))
+    except ValueError:
+        raise SyncError("error", "기준 컴퓨터의 응답을 읽지 못했어요.")
+    if not isinstance(out, dict):
+        raise SyncError("error", "기준 컴퓨터의 응답을 읽지 못했어요.")
+    return out
+
+
+def _client_target(host_text: str | None = None, key: str | None = None) -> tuple[str, int, str]:
+    s = config.get()
+    key = key if key is not None else s.get("sync_key") or ""
+    if not valid_key(key):
+        raise SyncError("setup", "동기화 키를 입력해 주세요." if not key else "동기화 키 형식이 맞지 않아요.")
+    host, port = parse_host(host_text if host_text is not None else s.get("sync_host") or "",
+                            int(s.get("sync_port") or config.DEFAULTS["sync_port"]))
+    return host, port, key
+
+
+def hello(host_text: str | None = None, key: str | None = None, timeout: float = HELLO_TIMEOUT) -> dict:
+    host, port, key = _client_target(host_text, key)
+    info = _request(host, port, key, "GET", "/sync/hello", None, timeout)
+    if info.get("device_id") == db.device_id():
+        raise SyncError("error", "이 컴퓨터 자신이에요. 기준 컴퓨터의 주소를 입력해 주세요.")
+    return info
+
+
+def sync_once(timeout: float = REQUEST_TIMEOUT) -> dict:
+    """기준 컴퓨터와 한 번 주고받아요. 실패하면 SyncError. 실패해도 cursor는 그대로라 다음에 다시 보내요."""
+    if config.get().get("sync_role") != "client":
+        raise SyncError("setup", "이 컴퓨터는 '기준 컴퓨터와 맞추기'로 설정되어 있지 않아요.")
+    with _client_lock:
+        _set_status(syncing=True, last_attempt=time.time())
+        try:
+            host, port, key = _client_target()
+            info = hello(timeout=min(HELLO_TIMEOUT, timeout))
+            peer_id = str(info.get("device_id") or "")
+            if not _UID.match(peer_id):
+                raise SyncError("error", "기준 컴퓨터의 응답이 잘못됐어요.")
+            peer = db.get_peer(peer_id) or {}
+            recv = int(peer.get("recv_rev") or 0)
+            sent = int(peer.get("sent_rev") or 0)
+            # 어느 쪽이든 DB를 예전 백업으로 되돌렸다면 처음부터 다시 맞춰요 (합치기가 멱등이라 안전해요)
+            if recv > int(info.get("rev") or 0):
+                recv = 0
+            if sent > db.current_rev():
+                sent = 0
+            name = str(info.get("device_name") or "기준 컴퓨터")
+            got = given = 0
+            for _ in range(MAX_ROUNDS):
+                out = changes_since(sent)
+                resp = _request(host, port, key, "POST", "/sync/exchange",
+                                {"from": db.device_id(), "from_name": device_name(), "changes": out, "since": recv},
+                                timeout)
+                incoming = resp.get("changes") or {}
+                res = apply_changes(incoming)
+                recv = int(incoming.get("rev") or recv)
+                sent = int(resp.get("ack_rev") or sent)
+                got += res["applied"]
+                given += int(resp.get("applied") or 0)
+                db.save_peer(peer_id, name=name, recv_rev=recv, sent_rev=sent, last_sync=time.time(), last_error=None)
+                if not (out.get("has_more") or incoming.get("has_more")):
+                    break
+            _set_status(state="ok", message="", last_sync=time.time(), recv=got, sent=given, peer_name=name)
+            if got or given:
+                log.info("동기화: 받은 변경 %s, 보낸 변경 %s", got, given)
+            return {"ok": True, "recv": got, "sent": given, "peer_name": name}
+        except SyncError as e:
+            _set_status(state=e.kind, message=e.message)
+            raise
+        except Exception as e:
+            log.exception("동기화 실패")
+            _set_status(state="error", message=f"동기화 중 오류가 났어요: {e}")
+            raise SyncError("error", f"동기화 중 오류가 났어요: {e}")
+        finally:
+            _set_status(syncing=False)
+
+
+class _ClientLoop:
+    def __init__(self):
+        self.stop_event = threading.Event()
+        self.wake_event = threading.Event()
+        self.thread = threading.Thread(target=self.run, name="sync-client", daemon=True)
+
+    def run(self):
+        delay = FIRST_DELAY
+        while not self.stop_event.is_set():
+            self.wake_event.wait(delay)
+            self.wake_event.clear()
+            if self.stop_event.is_set():
+                break
+            try:
+                sync_once()
+                delay = INTERVAL
+            except SyncError as e:
+                if e.kind != "offline":
+                    log.info("동기화 실패 (%s): %s", e.kind, e.message)
+                delay = INTERVAL if delay < INTERVAL else min(MAX_INTERVAL, delay * 2)
+            except Exception:
+                log.exception("동기화 루프 오류")
+                delay = MAX_INTERVAL
+
+
+_loop: _ClientLoop | None = None
+
+
+def _start_client() -> None:
+    global _loop
+    if _loop is None:
+        _loop = _ClientLoop()
+        _loop.thread.start()
+        _set_status(state="idle", message="곧 동기화해요.")
+    else:
+        _loop.wake_event.set()
+
+
+def _stop_client() -> None:
+    global _loop
+    if _loop is not None:
+        _loop.stop_event.set()
+        _loop.wake_event.set()
+        _loop = None
+
+
+# ================================================================== 시작, 설정 변경, 종료
+
+def reconfigure() -> None:
+    """설정의 역할에 맞게 서버/클라이언트를 켜고 꺼요. 앱 시작과 설정 저장 때 불러요."""
+    s = config.get()
+    role = s.get("sync_role", "off")
+    if role == "host":
+        _stop_client()
+        start_host(int(s.get("sync_port") or config.DEFAULTS["sync_port"]))
+    elif role == "client":
+        stop_host()
+        _start_client()
+    else:
+        stop_host()
+        _stop_client()
+        _set_status(state="off", message="")
+
+
+def shutdown(final_sync_seconds: float = 5.0) -> None:
+    """앱을 끌 때: 클라이언트면 마지막으로 한 번 (최대 5초) 동기화해요."""
+    if config.get().get("sync_role") == "client" and _loop is not None:
+        t = threading.Thread(target=lambda: _quiet(sync_once, min(REQUEST_TIMEOUT, final_sync_seconds)), daemon=True)
+        t.start()
+        t.join(final_sync_seconds)
+    _stop_client()
+    stop_host()
+
+
+def _quiet(fn, *args):
+    try:
+        fn(*args)
+    except Exception:
+        pass

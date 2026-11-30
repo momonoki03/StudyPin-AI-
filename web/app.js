@@ -1831,6 +1831,9 @@ function openSettings() {
       <span class="hint" style="margin:0">짧은 답이 오면 연결된 거예요.</span>
     </div>
     <div class="test-result hidden" id="set-test-result"></div>
+
+    ${syncSectionHtml()}
+
     <div class="data-row">핀·대화·진도 저장 위치: ${esc(st.data_dir || '')}
       <button class="btn ghost" id="set-open-data">열기</button></div>
     <div class="modal-actions"><button class="btn ghost" id="set-cancel">닫기</button>
@@ -1856,6 +1859,7 @@ function openSettings() {
   if (clr) clr.onclick = () => { clearKey = true; clr.textContent = '저장하면 키가 지워져요'; clr.disabled = true; };
   m.querySelector('#set-open-data').onclick = () => post('/api/open_folder', { which: 'data' }).catch((e) => toast(e.message, true));
   m.querySelector('#set-cancel').onclick = () => m.close();
+  const syncUi = bindSyncSection(m);
 
   const save = async () => {
     const payload = {
@@ -1864,6 +1868,7 @@ function openSettings() {
       claude_model: m.querySelector('#set-cc-model').value,
       api_model: m.querySelector('#set-api-model').value.trim(),
       custom_instructions: m.querySelector('#set-custom').value,
+      ...syncUi.payload(),
     };
     const lib = m.querySelector('#set-lib').value.trim();
     const libChanged = lib && lib !== (s.library_dir || '');
@@ -1875,8 +1880,11 @@ function openSettings() {
     applySettings(r.settings);
     S.state.claude_detected = r.claude_detected;
     if (libChanged && S.view === 'library') { S.docs = []; loadLibrary(); }
+    syncUi.saved();
+    checkSync();
     return r;
   };
+  syncUi.setSave(save);
 
   m.querySelector('#set-save').onclick = async () => {
     try {
@@ -1904,6 +1912,286 @@ function openSettings() {
     } finally {
       btn.disabled = false;
     }
+  };
+}
+
+// ------------------------------------------------------------------ 기기 간 동기화
+let syncModalPaint = null; // 설정 창이 열려 있으면 동기화 상태를 새로 그려요
+
+function syncLevel(st) {
+  if (!st || !st.role || st.role === 'off') return null;
+  if (['auth', 'clock', 'error'].includes(st.state)) return 'bad';
+  if (st.last_sync && Date.now() / 1000 - st.last_sync < 300 && st.state !== 'offline') return 'ok';
+  return 'idle';
+}
+
+function syncLine(st) {
+  if (!st || st.role === 'off') return '';
+  const bad = ['auth', 'clock', 'error', 'setup'].includes(st.state);
+  if (st.syncing) return '동기화하는 중이에요…';
+  if (bad) return st.message || '동기화하지 못했어요.';
+  const last = st.last_sync ? `마지막 동기화: ${timeAgo(st.last_sync)}` : '';
+  if (st.role === 'host') {
+    return last ? `${last}${st.peer_name ? ' · ' + st.peer_name : ''}` : (st.message || '다른 기기가 접속하기를 기다리는 중이에요.');
+  }
+  if (st.state === 'offline') return [st.peer_name ? `${st.peer_name}에 연결되지 않음` : '기준 컴퓨터에 연결되지 않음', last].filter(Boolean).join(' · ');
+  if (!last) return st.message || '아직 동기화하지 않았어요.';
+  return `${last} · 받은 변경 ${st.recv || 0} · 보낸 변경 ${st.sent || 0}`;
+}
+
+function paintSyncDots() {
+  const st = S.sync;
+  const level = syncLevel(st);
+  document.querySelectorAll('.sync-dot').forEach((el) => {
+    el.classList.toggle('hidden', !level);
+    el.classList.remove('ok', 'idle', 'bad');
+    if (level) el.classList.add(level);
+    el.classList.toggle('busy', !!(st && st.syncing));
+    el.title = level ? `기기 간 동기화 (${st.role === 'host' ? '기준 컴퓨터' : '맞추기'})\n${syncLine(st)}` : '';
+  });
+}
+
+async function checkSync() {
+  try {
+    applySyncStatus(await api('/api/sync/status'));
+  } catch (e) { /* 다음에 다시 */ }
+}
+
+function applySyncStatus(st) {
+  S.sync = st;
+  paintSyncDots();
+  if (syncModalPaint) syncModalPaint();
+  if (S.dataVersion == null) S.dataVersion = st.data_version;
+  else if (st.data_version !== S.dataVersion) {
+    S.dataVersion = st.data_version;
+    onRemoteChanges();
+  }
+}
+
+// 다른 기기에서 받은 변경을 화면에 반영해요. 입력 중인 글자는 건드리지 않아요.
+async function onRemoteChanges() {
+  if (S.view === 'library') { loadLibrary(); return; }
+  if (S.view !== 'reader' || !S.doc) return;
+  await refreshPins();
+  if (S.thread) {
+    const id = S.thread.pin.id;
+    if (!S.pins.some((p) => p.id === id)) {
+      toast('다른 기기에서 삭제된 핀이에요.');
+      backToList();
+    } else {
+      try {
+        const r = await api('/api/pins/' + id);
+        if (S.thread && S.thread.pin.id === id) {
+          S.thread.messages = r.messages;
+          S.thread.pin = Object.assign(S.thread.pin, r.pin);
+          rerenderMessages(false);
+        }
+      } catch (e) {
+        if (e.status === 404 && S.thread && S.thread.pin.id === id) {
+          toast('다른 기기에서 삭제된 핀이에요.');
+          backToList();
+        }
+      }
+    }
+  }
+  if (S.noteMode) loadNotes();
+}
+
+function syncSectionHtml() {
+  const s = S.settings;
+  const st = S.sync || {};
+  return `<div class="sync-sec">
+    <label class="field-label">기기 간 동기화</label>
+    <p class="hint" style="margin:-2px 0 10px">진도·핀·대화·요약 노트를 같은 와이파이의 두 컴퓨터끼리 맞춰요. 교안 PDF는 OneDrive로 맞춰 주세요.</p>
+    <div class="seg seg3" id="set-sync-role">
+      <label data-v="off"><span class="t">끄기</span><span class="d">이 컴퓨터만 써요.</span></label>
+      <label data-v="host"><span class="t">이 컴퓨터가 기준 (맥미니)</span><span class="d">켜 두는 컴퓨터예요. 다른 기기의 접속을 받아요.</span></label>
+      <label data-v="client"><span class="t">기준 컴퓨터와 맞추기 (그램)</span><span class="d">기준 컴퓨터가 보이면 자동으로 맞춰요.</span></label>
+    </div>
+    <div class="sub-fields hidden" id="set-sync-common">
+      <label class="field-label" for="set-sync-name">이 기기 이름</label>
+      <input class="input" id="set-sync-name" maxlength="40" value="${esc(s.device_name || '')}" placeholder="${esc(st.device_name || '')}">
+    </div>
+    <div class="sub-fields hidden" id="set-sync-host">
+      <label class="field-label">이 컴퓨터의 주소</label>
+      <div class="sync-addrs" id="sync-addrs"></div>
+      <label class="field-label" for="set-sync-port">포트</label>
+      <input class="input" id="set-sync-port" inputmode="numeric" style="width:120px" value="${esc(s.sync_port || 47321)}">
+      <label class="field-label">동기화 키</label>
+      <div class="field-row"><input class="input mono" id="sync-key-view" readonly>
+        <button class="btn" id="sync-key-show">보기</button><button class="btn" id="sync-key-copy">복사</button>
+        <button class="btn" id="sync-key-new">새로 만들기</button></div>
+      <p class="hint">맞출 컴퓨터(그램)의 설정에 위 주소와 이 키를 입력하면 짝이 맺어져요.</p>
+      <label class="field-label">연결된 기기</label>
+      <div class="sync-peers" id="sync-peers"></div>
+    </div>
+    <div class="sub-fields hidden" id="set-sync-client">
+      <label class="field-label" for="set-sync-addr">기준 컴퓨터 주소</label>
+      <input class="input" id="set-sync-addr" spellcheck="false" autocomplete="off" value="${esc(s.sync_host || '')}"
+        placeholder="예: 192.168.0.23 또는 맥미니이름.local">
+      <label class="field-label" for="set-sync-key">동기화 키</label>
+      <input class="input mono" id="set-sync-key" type="password" autocomplete="off" spellcheck="false"
+        placeholder="${s.sync_key_set ? '저장된 키가 있어요. 바꾸려면 새로 입력' : '기준 컴퓨터 화면의 키 (예: K7QX-…)'}">
+      <div class="field-row" style="margin-top:12px">
+        <button class="btn" id="sync-test">연결 테스트</button><button class="btn" id="sync-now">지금 동기화</button></div>
+      <div class="test-result hidden" id="sync-test-result"></div>
+    </div>
+    <p class="sync-line" id="sync-line"></p>
+  </div>`;
+}
+
+function bindSyncSection(m) {
+  const q = (sel) => m.querySelector(sel);
+  let role = S.settings.sync_role || 'off';
+  let keyShown = false;
+  let hostKey = '';
+  let saveFn = null;
+
+  const paintStatus = () => {
+    if (!document.body.contains(m)) { syncModalPaint = null; return; }
+    const st = S.sync || {};
+    const line = q('#sync-line');
+    line.textContent = st.role === role ? syncLine(st) : '';
+    line.className = 'sync-line ' + (st.role === role ? (syncLevel(st) || '') : '');
+    if (role !== 'host' || st.role !== 'host') return;
+    const port = st.port || S.settings.sync_port || 47321;
+    const list = (st.addresses || []).map((a) => `${a}:${port}`).concat(st.hostname ? [`${st.hostname}:${port}`] : []);
+    q('#sync-addrs').innerHTML = list.length
+      ? list.map((a) => `<div class="sync-addr"><code>${esc(a)}</code>
+          <button class="btn ghost" data-copy="${esc(a)}">${icon('copy')} 복사</button></div>`).join('')
+      : '<p class="hint" style="margin:0">주소를 찾지 못했어요. 와이파이에 연결되어 있는지 확인해 주세요.</p>';
+    q('#sync-addrs').querySelectorAll('[data-copy]').forEach((b) => {
+      b.onclick = async () => toast((await copyText(b.dataset.copy)) ? '주소를 복사했어요.' : '복사하지 못했어요.', false, 1600);
+    });
+    const peers = st.peers || [];
+    q('#sync-peers').innerHTML = peers.length
+      ? peers.map((p) => `<div class="sync-peer"><span>${esc(p.name)}</span>
+          <span class="when">${p.last_sync ? '마지막 동기화 ' + timeAgo(p.last_sync) : '아직 동기화 안 함'}</span></div>`).join('')
+      : '<p class="hint" style="margin:0">아직 연결된 기기가 없어요.</p>';
+    q('#sync-key-view').value = keyShown ? hostKey : (st.key_set ? '••••-••••-••••-••••-••••' : '');
+  };
+  const paint = () => {
+    q('#set-sync-role').querySelectorAll('label').forEach((l) => l.classList.toggle('on', l.dataset.v === role));
+    q('#set-sync-common').classList.toggle('hidden', role === 'off');
+    q('#set-sync-host').classList.toggle('hidden', role !== 'host');
+    q('#set-sync-client').classList.toggle('hidden', role !== 'client');
+    paintStatus();
+  };
+  syncModalPaint = paintStatus;
+
+  // 역할은 고르는 즉시 저장해서 동기화 서버/루프를 바로 켜고 꺼요
+  q('#set-sync-role').querySelectorAll('label').forEach((l) => {
+    l.onclick = async (e) => {
+      e.preventDefault();
+      if (l.dataset.v === role) return;
+      role = l.dataset.v;
+      paint();
+      try {
+        const r = await post('/api/settings', { sync_role: role });
+        S.settings = r.settings;
+        if (role === 'host' && !r.settings.sync_key_set) {
+          hostKey = (await post('/api/sync/new_key')).key;
+          S.settings.sync_key_set = true;
+        }
+        await checkSync();
+        paint();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+  });
+
+  const fetchKey = async () => {
+    if (!hostKey) hostKey = (await api('/api/sync/key')).key || '';
+    return hostKey;
+  };
+  q('#sync-key-show').onclick = async () => {
+    keyShown = !keyShown;
+    if (keyShown) await fetchKey().catch(() => '');
+    q('#sync-key-show').textContent = keyShown ? '숨기기' : '보기';
+    paintStatus();
+  };
+  q('#sync-key-copy').onclick = async () => {
+    const k = await fetchKey().catch(() => '');
+    const ok = !!k && (await copyText(k));
+    toast(ok ? '동기화 키를 복사했어요.' : '복사하지 못했어요.', !ok, 1800);
+  };
+  q('#sync-key-new').onclick = async () => {
+    const ok = await confirmDialog('새 키를 만들면 지금 연결된 기기는 새 키를 입력할 때까지 동기화되지 않아요. 새로 만들까요?',
+      '새로 만들기', true);
+    if (!ok) return;
+    try {
+      hostKey = (await post('/api/sync/new_key')).key;
+      keyShown = true;
+      q('#sync-key-show').textContent = '숨기기';
+      await checkSync();
+      paintStatus();
+      toast('새 동기화 키를 만들었어요.');
+    } catch (e) {
+      toast(e.message, true);
+    }
+  };
+
+  const result = (cls, text) => {
+    const out = q('#sync-test-result');
+    out.className = 'test-result ' + cls;
+    out.textContent = text;
+  };
+  q('#sync-test').onclick = async () => {
+    const btn = q('#sync-test');
+    btn.disabled = true;
+    result('', '연결을 확인하는 중이에요…');
+    const body = { host: q('#set-sync-addr').value.trim() };
+    const k = q('#set-sync-key').value.trim();
+    if (k) body.key = k;
+    try {
+      const r = await post('/api/sync/test', body);
+      result(r.ok ? 'ok' : 'bad', r.message);
+    } catch (e) {
+      result('bad', e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  };
+  q('#sync-now').onclick = async () => {
+    const btn = q('#sync-now');
+    btn.disabled = true;
+    result('', '동기화하는 중이에요… (처음에는 조금 걸릴 수 있어요)');
+    try {
+      if (saveFn) await saveFn();
+      S.sync = Object.assign({}, S.sync, { syncing: true });
+      paintSyncDots();
+      const r = await post('/api/sync/now');
+      const res = r.result || {};
+      applySyncStatus(r);
+      if (res.ok) result('ok', `${res.peer_name || '기준 컴퓨터'}와 맞췄어요. 받은 변경 ${res.recv} · 보낸 변경 ${res.sent}`);
+      else result('bad', res.message || '동기화하지 못했어요.');
+    } catch (e) {
+      result('bad', e.message);
+      checkSync();
+    } finally {
+      btn.disabled = false;
+    }
+  };
+
+  paint();
+  checkSync();
+  return {
+    payload() {
+      const p = { device_name: q('#set-sync-name').value.trim() };
+      if (role === 'host') p.sync_port = parseInt(q('#set-sync-port').value, 10) || 47321;
+      if (role === 'client') {
+        p.sync_host = q('#set-sync-addr').value.trim();
+        const k = q('#set-sync-key').value.trim();
+        if (k) p.sync_key = k;
+      }
+      return p;
+    },
+    saved() {
+      const k = q('#set-sync-key');
+      if (k.value) { k.value = ''; k.placeholder = '저장된 키가 있어요. 바꾸려면 새로 입력'; }
+    },
+    setSave(fn) { saveFn = fn; },
   };
 }
 
@@ -1966,7 +2254,11 @@ function bindGlobal() {
     requestLayout();
     if (S.thread) setCrop($('#th-crop'), S.thread.pin.page, S.thread.pin.x, S.thread.pin.y);
   });
-  window.addEventListener('focus', () => { if (S.view === 'library') loadLibrary(); });
+  window.addEventListener('focus', () => {
+    if (S.view === 'library') loadLibrary();
+    checkSync();
+  });
+  document.querySelectorAll('.sync-dot').forEach((el) => { el.onclick = openSettings; });
   document.addEventListener('click', (e) => {
     const a = e.target.closest('a[href]');
     if (!a) return;
@@ -2001,6 +2293,10 @@ async function boot() {
     beat();
     setInterval(beat, 10000);
   }
+  // 다른 기기에서 받은 변경이 있는지 15초마다 확인해요
+  S.dataVersion = S.state.data_version;
+  checkSync();
+  setInterval(checkSync, 15000);
   if (S.state.needs_setup) showSetup();
   else showLibrary();
 }

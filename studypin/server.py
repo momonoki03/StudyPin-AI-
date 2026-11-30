@@ -18,7 +18,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import ai, config, db, library, pdfdoc
+from . import ai, config, db, library, pdfdoc, sync
 
 log = logging.getLogger("studypin.server")
 
@@ -294,6 +294,7 @@ def r_state(h, body):
         "claude_detected": ai.find_claude(s.get("claude_path", "")),
         "api_models": config.API_MODELS,
         "claude_models": config.CLAUDE_MODELS,
+        "data_version": db.data_version(),
     }
 
 
@@ -301,9 +302,14 @@ def r_state(h, body):
 def r_settings(h, body):
     changes: dict = {}
     for key in ("backend", "claude_path", "claude_model", "api_model", "custom_instructions",
-                "split", "fit_mode", "panel_hidden", "pins_hidden"):
+                "split", "fit_mode", "panel_hidden", "pins_hidden",
+                "sync_role", "sync_port", "sync_host", "device_name"):
         if key in body:
             changes[key] = body[key]
+    if body.get("sync_key"):
+        if not sync.valid_key(str(body["sync_key"])):
+            raise ApiError(400, "동기화 키 형식이 맞지 않아요. 기준 컴퓨터 화면의 키를 그대로 붙여넣어 주세요.")
+        changes["sync_key"] = sync.format_key(str(body["sync_key"]))
     if body.get("api_key"):
         changes["api_key"] = str(body["api_key"]).strip()
     if body.get("clear_api_key"):
@@ -321,7 +327,10 @@ def r_settings(h, body):
         if not p.is_dir():
             raise ApiError(400, f"폴더를 찾을 수 없어요: {p}")
         changes["library_dir"] = str(p.resolve())
+    before = config.get()
     s = config.update(changes)
+    if any(before.get(k) != s.get(k) for k in ("sync_role", "sync_port", "sync_host", "sync_key")):
+        sync.reconfigure()
     return {"settings": config.public(s), "claude_detected": ai.find_claude(s.get("claude_path", ""))}
 
 
@@ -606,6 +615,55 @@ def r_fullscreen(h, body):
         except Exception as e:
             log.warning("전체 화면 전환 실패: %s", e)
     return {"ok": False}
+
+
+# ---- 기기 간 동기화
+
+@route("GET", "/api/sync/status")
+def r_sync_status(h, body):
+    return sync.status()
+
+
+@route("POST", "/api/sync/now")
+def r_sync_now(h, body):
+    try:
+        res = sync.sync_once()
+        return dict(sync.status(), result=res)
+    except sync.SyncError as e:
+        return dict(sync.status(), result={"ok": False, "kind": e.kind, "message": e.message})
+
+
+@route("POST", "/api/sync/test")
+def r_sync_test(h, body):
+    """저장하지 않은 주소/키로도 기준 컴퓨터에 닿는지 확인해요."""
+    host = body.get("host")
+    key = body.get("key") or None
+    if key is not None and not sync.valid_key(str(key)):
+        return {"ok": False, "message": "동기화 키 형식이 맞지 않아요."}
+    try:
+        info = sync.hello(None if host is None else str(host), None if key is None else str(key), timeout=4)
+    except sync.SyncError as e:
+        msg = "기준 컴퓨터에 연결되지 않아요. 같은 와이파이인지, 맥미니에서 앱이 켜져 있는지, 주소가 맞는지 확인해 주세요." \
+            if e.kind == "offline" else e.message
+        return {"ok": False, "kind": e.kind, "message": msg}
+    name = info.get("device_name") or "기준 컴퓨터"
+    note = ""
+    if info.get("app_version") and info["app_version"] != config.APP_VERSION:
+        note = f" (앱 버전이 달라요: 상대 {info['app_version']}, 이 컴퓨터 {config.APP_VERSION})"
+    return {"ok": True, "message": f"{name}와 연결됐어요.{note}", "peer_name": name}
+
+
+@route("GET", "/api/sync/key")
+def r_sync_key(h, body):
+    return {"key": config.get().get("sync_key") or ""}
+
+
+@route("POST", "/api/sync/new_key")
+def r_sync_new_key(h, body):
+    key = sync.generate_key()
+    config.update({"sync_key": key})
+    sync.reconfigure()
+    return {"key": key}
 
 
 @route("POST", "/api/heartbeat")

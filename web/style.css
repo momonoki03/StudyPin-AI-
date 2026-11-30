@@ -544,6 +544,33 @@ body.resizing, body.resizing * { cursor: col-resize !important; user-select: non
 .test-result.ok { background: var(--ok-weak); color: #13603a; }
 .test-result.bad { background: #fdf3f3; color: #8a2b2b; }
 select.input { padding-right: 8px; }
+/* 기기 간 동기화 */
+.sync-sec { margin-top: 22px; padding-top: 4px; border-top: 1px solid var(--line); }
+.seg.seg3 { grid-template-columns: 1fr 1fr 1fr; }
+.input.mono, .sync-addr code { font-family: var(--mono); font-size: 13px; }
+.sync-addrs { display: flex; flex-direction: column; gap: 6px; }
+.sync-addr { display: flex; align-items: center; gap: 8px; }
+.sync-addr code { flex: 1; min-width: 0; padding: 7px 10px; border-radius: 8px; background: var(--hover); word-break: break-all; }
+.sync-addr .btn { height: 32px; padding: 0 10px; display: inline-flex; align-items: center; gap: 5px; }
+.sync-addr .btn svg.ic { width: 15px; height: 15px; }
+.sync-peers { display: flex; flex-direction: column; gap: 4px; }
+.sync-peer { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; padding: 7px 10px;
+             border: 1px solid var(--line); border-radius: 8px; }
+.sync-peer .when { color: var(--ink-3); font-size: 12.5px; }
+.sync-line { font-size: 12.5px; color: var(--ink-2); margin: 12px 0 0; min-height: 18px; line-height: 1.5; }
+.sync-line.bad { color: #8a2b2b; }
+.sync-line.ok { color: #13603a; }
+.sync-dot {
+  width: 26px; height: 26px; flex: none; border: none; background: transparent; border-radius: 8px; cursor: pointer;
+  display: inline-flex; align-items: center; justify-content: center; padding: 0;
+}
+.sync-dot:hover { background: var(--hover); }
+.sync-dot::after { content: ""; width: 9px; height: 9px; border-radius: 50%; background: var(--ink-3); }
+.sync-dot.ok::after { background: var(--ok); }
+.sync-dot.bad::after { background: var(--danger); }
+.sync-dot.busy::after { animation: sync-blink .8s ease-in-out infinite; }
+@keyframes sync-blink { 50% { opacity: .25; } }
+.sync-dot.hidden { display: none; }
 .data-row { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-3); margin-top: 6px; word-break: break-all; }
 
 /* ---------- 토스트 ---------- */

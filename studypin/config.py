@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "StudyPin"
-APP_VERSION = "0.2.0"
+APP_VERSION = "0.3.0"
 
 # 앱 코드가 있는 폴더 (StudyPin/)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -47,6 +47,12 @@ DEFAULTS: dict = {
     "fit_mode": "page",  # "page"(쪽 맞춤) | "width"(폭 맞춤)
     "panel_hidden": False,
     "pins_hidden": False,  # 공부할 때 페이지 위의 핀 숨기기
+    # 기기 간 동기화 (설정은 기기마다 따로예요. 동기화하지 않아요)
+    "sync_role": "off",  # "off" | "host"(기준 컴퓨터) | "client"(기준 컴퓨터와 맞추기)
+    "sync_port": 47321,  # 기준 컴퓨터가 여는 포트
+    "sync_host": "",  # 클라이언트: 기준 컴퓨터 주소 (예: 192.168.0.23:47321, 맥미니.local)
+    "sync_key": "",  # 짝 맺기 키 (두 컴퓨터가 같아야 해요)
+    "device_name": "",  # 이 기기 이름 ("" = 컴퓨터 이름)
 }
 
 log = logging.getLogger("studypin.config")
@@ -65,6 +71,11 @@ def _validate(data: dict) -> dict:
         value = data.get(key, default)
         if isinstance(default, bool):
             value = bool(value)
+        elif isinstance(default, int):
+            try:
+                value = int(value)
+            except (TypeError, ValueError):
+                value = default
         elif isinstance(default, float):
             try:
                 value = float(value)
@@ -81,6 +92,12 @@ def _validate(data: dict) -> dict:
     out["custom_instructions"] = out["custom_instructions"][:2000]
     if not out["api_model"]:
         out["api_model"] = API_MODELS[0]
+    if out["sync_role"] not in ("off", "host", "client"):
+        out["sync_role"] = "off"
+    if not 1024 <= out["sync_port"] <= 65535:
+        out["sync_port"] = DEFAULTS["sync_port"]
+    out["sync_host"] = out["sync_host"][:200]
+    out["device_name"] = out["device_name"][:40]
     return out
 
 
@@ -129,10 +146,11 @@ def update(changes: dict) -> dict:
 
 def public(data: dict) -> dict:
     """화면으로 보낼 설정. API 키 원문은 보내지 않아요."""
-    out = {k: v for k, v in data.items() if k != "api_key"}
+    out = {k: v for k, v in data.items() if k not in ("api_key", "sync_key")}
     key = data.get("api_key") or ""
     out["api_key_set"] = bool(key)
     out["api_key_hint"] = ("…" + key[-4:]) if len(key) >= 8 else ""
+    out["sync_key_set"] = bool(data.get("sync_key"))
     return out
 
 

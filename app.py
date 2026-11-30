@@ -25,7 +25,7 @@ if sys.stderr is None:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from studypin import ai, config, db, server  # noqa: E402
+from studypin import ai, config, db, server, sync  # noqa: E402
 
 log = logging.getLogger("studypin")
 
@@ -216,6 +216,7 @@ def main() -> None:
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     url = server.app_url()
     log.info("StudyPin %s 시작: 데이터 폴더 %s", config.APP_VERSION, config.DATA_DIR)
+    sync.reconfigure()  # 설정에 따라 동기화 서버(맥미니) 또는 동기화 루프(그램)를 켜요
 
     try:
         if args.server:
@@ -227,8 +228,13 @@ def main() -> None:
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            sync.shutdown()  # 클라이언트면 마지막으로 한 번 (최대 5초) 동기화
+        except Exception:
+            log.exception("동기화 종료 실패")
         ai.cancel_all()
         httpd.shutdown()
+        db.close()
         log.info("StudyPin 종료")
 
 
