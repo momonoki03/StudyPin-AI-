@@ -101,6 +101,35 @@ def set_window_icon(title: str) -> bool:
     return bool(found)
 
 
+def set_mac_dock_icon() -> None:
+    """Dock 아이콘을 파이썬 로켓 대신 web/studypin.icns 로 바꿔요 (macOS 전용)."""
+    if sys.platform != "darwin":
+        return
+    icon_path = config.WEB_DIR / "studypin.icns"
+    if not icon_path.is_file():
+        icon_path = config.WEB_DIR / "studypin_mac_1024.png"
+    if not icon_path.is_file():
+        log.info("맥 아이콘 파일이 없어요: %s", icon_path)
+        return
+    try:
+        from AppKit import NSApplication, NSImage  # type: ignore
+        from PyObjCTools import AppHelper  # type: ignore
+    except Exception as e:
+        log.info("pyobjc를 불러오지 못해서 Dock 아이콘을 바꾸지 못했어요: %s", e)
+        return
+
+    def _apply():
+        try:
+            image = NSImage.alloc().initWithContentsOfFile_(str(icon_path))
+            if image is not None:
+                NSApplication.sharedApplication().setApplicationIconImage_(image)
+        except Exception:
+            log.exception("Dock 아이콘 설정 실패")
+
+    # AppKit은 메인 스레드에서만 만져야 해요.
+    AppHelper.callAfter(_apply)
+
+
 def run_native(url: str) -> bool:
     """pywebview로 독립된 앱 창을 띄워요. 실패하면 False."""
     try:
@@ -122,6 +151,10 @@ def run_native(url: str) -> bool:
                 window.maximize()
             except Exception:
                 pass
+            try:
+                set_mac_dock_icon()
+            except Exception:
+                log.exception("Dock 아이콘 설정 실패")
             for _ in range(20):  # 창이 화면에 나타날 때까지 잠깐 기다렸다가 아이콘을 붙여요
                 try:
                     if set_window_icon(config.APP_NAME):
