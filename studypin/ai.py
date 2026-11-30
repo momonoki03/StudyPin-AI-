@@ -197,7 +197,7 @@ def _kill(proc) -> None:
 def _run_job(job: Job) -> None:
     try:
         pin = db.get_pin(job.pin_id)
-        if not pin:
+        if not pin or pin.get("deleted"):
             raise AIError("핀을 찾을 수 없어요.")
         doc = db.get_document(pin["doc_id"])
         path = library.resolve(pin["doc_id"])

@@ -197,8 +197,8 @@ def _pin_out(p: dict) -> dict:
 
 def _get_pin(pin_id: str) -> dict:
     pin = db.get_pin(int(pin_id))
-    if not pin:
-        raise ApiError(404, "핀을 찾을 수 없어요.")
+    if not pin or pin.get("deleted"):
+        raise ApiError(404, "핀을 찾을 수 없어요. 다른 기기에서 삭제됐을 수 있어요.")
     return pin
 
 
