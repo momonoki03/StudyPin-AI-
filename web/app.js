@@ -2031,7 +2031,7 @@ function syncSectionHtml() {
         placeholder="예: 192.168.0.23 또는 맥미니이름.local">
       <label class="field-label" for="set-sync-key">동기화 키</label>
       <input class="input mono" id="set-sync-key" type="password" autocomplete="off" spellcheck="false"
-        placeholder="${s.sync_key_set ? '저장된 키가 있어요. 바꾸려면 새로 입력' : '기준 컴퓨터 화면의 키 (예: K7QX-…)'}">
+        placeholder="${s.sync_key_set ? '저장된 키가 있어요. 바꾸려면 새로 입력' : '기준 컴퓨터 화면의 숫자 12자리 (예: 4829-1375-0614)'}">
       <div class="field-row" style="margin-top:12px">
         <button class="btn" id="sync-test">연결 테스트</button><button class="btn" id="sync-now">지금 동기화</button></div>
       <div class="test-result hidden" id="sync-test-result"></div>

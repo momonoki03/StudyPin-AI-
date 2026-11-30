@@ -315,6 +315,32 @@ class SyncTest(unittest.TestCase):
         r = self.client.post("/api/sync/test", {})
         self.assertTrue(r["ok"], r)
 
+    def test_99_digit_key_and_lockout(self):
+        k = sync.generate_key()
+        self.assertRegex(k, r"^\d{4}-\d{4}-\d{4}$")
+        self.assertTrue(sync.valid_key(k) and sync.valid_key(k.replace("-", " ")))
+        self.assertTrue(sync.valid_key("A" * 52))  # 예전 52글자 키도 받아요
+        for bad in ("12345678901", "1234567890123", "abcd-efgh-ijkl", ""):
+            self.assertFalse(sync.valid_key(bad), bad)
+        self.assertEqual(sync.format_key("482913750614"), "4829-1375-0614")
+        # 숫자 키는 그대로 쓰지 않고 늘려서 써요
+        self.assertNotEqual(sync._mac_key(k), sync.normalize_key(k).encode())
+        self.assertEqual(len(sync._mac_key(k)), 32)
+        # 틀린 키가 계속 들어오면 잠그고, 잠긴 동안은 맞는 키도 막아요.
+        # 기준 컴퓨터는 따로 떠 있어서 앞 테스트에서 틀린 횟수가 남아 있을 수 있어요. 그래서 맨 마지막 테스트로 둬요.
+        statuses = []
+        for _ in range(sync.FAIL_LIMIT):
+            statuses.append(self.signed("GET", "/sync/hello", key=sync.generate_key())[0])
+            if statuses[-1] == 429:
+                break
+        self.assertEqual(statuses[-1], 429, statuses)
+        self.assertTrue(set(statuses[:-1]) <= {401}, statuses)
+        status, out, *_ = self.signed("GET", "/sync/hello")
+        self.assertEqual((status, out.get("error")), (429, "locked"))
+        r = self.client.post("/api/sync/test", {})
+        self.assertEqual((r["ok"], r.get("kind")), (False, "auth"))
+        self.assertIn("10분", r["message"])
+
     def test_09_migration_from_v02(self):
         path = self.tmp / "v02" / "studypin.db"
         path.parent.mkdir()

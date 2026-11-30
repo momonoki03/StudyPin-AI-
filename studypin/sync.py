@@ -7,7 +7,7 @@
 """
 from __future__ import annotations
 
-import base64
+import functools
 import hashlib
 import hmac
 import ipaddress
@@ -34,6 +34,10 @@ BATCH_LIMIT = 500  # 한 번에 보내는 최대 행 수
 MAX_ROUNDS = 20  # 한 번 동기화할 때 최대 주고받기 횟수
 MAX_BODY = 20 * 1024 * 1024  # 요청 본문 최대 크기
 CLOCK_SKEW = 300  # 허용하는 시계 차이 (초)
+KEY_SALT = b"StudyPin-sync-key-v1"
+FAIL_LIMIT = 10  # 틀린 키가 이만큼 들어오면
+FAIL_WINDOW = 600  # (이 시간 안에)
+LOCK_SECONDS = 600  # 이 시간 동안 그 기기의 요청을 막아요
 HELLO_TIMEOUT = 2.0
 REQUEST_TIMEOUT = 15.0
 FIRST_DELAY = 10  # 앱 시작 후 첫 동기화까지
@@ -64,18 +68,23 @@ class SyncError(Exception):
 # ================================================================== 키와 서명
 
 def generate_key() -> str:
-    """32바이트 랜덤 키를 base32로 바꿔 4글자씩 끊어 보여 줘요 (예: K7QX-…)."""
-    raw = base64.b32encode(secrets.token_bytes(32)).decode("ascii").rstrip("=")
-    return "-".join(raw[i:i + 4] for i in range(0, len(raw), 4))
+    """숫자 12자리 키를 4자리씩 끊어 보여 줘요 (예: 4829-1375-0614)."""
+    raw = f"{secrets.randbelow(10 ** 12):012d}"
+    return "-".join(raw[i:i + 4] for i in range(0, 12, 4))
 
 
 def normalize_key(key: str) -> str:
     return re.sub(r"[^A-Za-z0-9]", "", key or "").upper()
 
 
+def _is_digit_key(k: str) -> bool:
+    return len(k) == 12 and k.isdigit()
+
+
 def valid_key(key: str) -> bool:
+    """숫자 12자리 키, 또는 예전(0.3.0 처음 버전)의 52글자 키를 받아요."""
     k = normalize_key(key)
-    return len(k) == 52 and re.fullmatch(r"[A-Z2-7]+", k) is not None
+    return _is_digit_key(k) or (len(k) == 52 and re.fullmatch(r"[A-Z2-7]+", k) is not None)
 
 
 def format_key(key: str) -> str:
@@ -83,16 +92,60 @@ def format_key(key: str) -> str:
     return "-".join(k[i:i + 4] for i in range(0, len(k), 4))
 
 
+@functools.lru_cache(maxsize=8)
+def _mac_key(key: str) -> bytes:
+    """서명에 쓰는 비밀값.
+
+    숫자 12자리 키는 짧아서, 엿본 요청 하나로 컴퓨터가 모든 숫자를 맞혀 볼 수 있어요.
+    그래서 scrypt로 한 번 계산하는 데 0.1초쯤 걸리게 만들어요. 그러면 다 맞혀 보는 데 수천 년이 걸려요.
+    키마다 한 번만 계산하고 기억해 두니까 평소 동기화는 느려지지 않아요.
+    """
+    k = normalize_key(key)
+    if _is_digit_key(k):
+        return hashlib.scrypt(k.encode("ascii"), salt=KEY_SALT, n=2 ** 16, r=8, p=1,
+                              maxmem=256 * 1024 * 1024, dklen=32)
+    return k.encode("ascii")
+
+
 def sign(key: str, method: str, path: str, ts: str, body: bytes, nonce: str = "") -> str:
     """같은 초에 같은 요청을 두 번 보내도 서명이 달라지도록 매번 새 nonce를 함께 서명해요."""
     msg = f"{method}\n{path}\n{ts}\n{nonce}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
-    return hmac.new(normalize_key(key).encode("ascii"), msg, hashlib.sha256).hexdigest()
+    return hmac.new(_mac_key(key), msg, hashlib.sha256).hexdigest()
 
 
 def sign_response(key: str, req_sig: str, body: bytes) -> str:
     """응답에도 서명해서, 다른 기기가 기준 컴퓨터인 척 가짜 데이터를 보내지 못하게 해요."""
     msg = f"RESP\n{req_sig}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
-    return hmac.new(normalize_key(key).encode("ascii"), msg, hashlib.sha256).hexdigest()
+    return hmac.new(_mac_key(key), msg, hashlib.sha256).hexdigest()
+
+
+# ------------------------------------------------------------ 틀린 키 잠금
+_fail_lock = threading.Lock()
+_fails: dict[str, list[float]] = {}  # 보낸 곳 IP -> 최근 틀린 시각들
+_locked_until: dict[str, float] = {}
+
+
+def _is_locked(ip: str, now: float) -> bool:
+    with _fail_lock:
+        until = _locked_until.get(ip, 0)
+        if until > now:
+            return True
+        _locked_until.pop(ip, None)
+        return False
+
+
+def _record_fail(ip: str, now: float) -> None:
+    with _fail_lock:
+        if len(_fails) > 1000:  # 이상하게 많아지면 오래된 기록을 비워요
+            _fails.clear()
+        recent = [t for t in _fails.get(ip, []) if now - t < FAIL_WINDOW]
+        recent.append(now)
+        if len(recent) >= FAIL_LIMIT:
+            _locked_until[ip] = now + LOCK_SECONDS
+            _fails.pop(ip, None)
+            log.warning("틀린 동기화 키가 %s에서 %d번 들어와서 %d분 동안 막았어요", ip, FAIL_LIMIT, LOCK_SECONDS // 60)
+        else:
+            _fails[ip] = recent
 
 
 def device_name() -> str:
@@ -527,9 +580,13 @@ class _HostHandler(BaseHTTPRequestHandler):
             sig = (self.headers.get("X-SP-Sign") or "").lower()
             if not key or not dev or not ts.isdigit() or not sig or not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
                 return self._reply(401, {"error": "unauthorized"})
-            if not hmac.compare_digest(sign(key, method, path, ts, body, nonce), sig):
-                return self._reply(401, {"error": "unauthorized"})
             now = time.time()
+            ip = self.client_address[0] if self.client_address else ""
+            if _is_locked(ip, now):
+                return self._reply(429, {"error": "locked"})
+            if not hmac.compare_digest(sign(key, method, path, ts, body, nonce), sig):
+                _record_fail(ip, now)
+                return self._reply(401, {"error": "unauthorized"})
             if abs(now - int(ts)) > CLOCK_SKEW:
                 return self._reply(403, {"error": "clock", "server_time": now})
             with _seen_lock:
@@ -657,6 +714,8 @@ def _request(host: str, port: int, key: str, method: str, path: str, obj: dict |
             info = {}
         if e.code == 401:
             raise SyncError("auth", "동기화 키가 맞지 않아요.")
+        if e.code == 429:
+            raise SyncError("auth", "틀린 키가 여러 번 들어와서 기준 컴퓨터가 잠깐 막았어요. 키를 확인하고 10분 뒤에 다시 해 주세요.")
         if e.code == 403 and info.get("error") == "clock":
             diff = abs(time.time() - float(info.get("server_time") or 0))
             raise SyncError("clock", f"두 컴퓨터의 시계를 맞춰 주세요. (차이 약 {int(diff // 60)}분)")
