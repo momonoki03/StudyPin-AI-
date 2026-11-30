@@ -2454,6 +2454,106 @@ function bindGlobal() {
   window.addEventListener('beforeunload', flushProgress);
 }
 
+// ------------------------------------------------------------------ 업데이트 알림
+const UPD = { info: null, dismissed: '', phase: '', note: '' }; // phase: '' | 'pulling' | 'restarting'
+
+async function checkUpdate() {
+  try {
+    UPD.info = await api('/api/update');
+    paintUpdate();
+  } catch (e) { /* 다음에 다시 */ }
+}
+
+function updKey(i) {
+  return [i.latest || '', i.behind || 0, i.peer_version || '', i.updated ? 'u' : ''].join(':');
+}
+
+function paintUpdate() {
+  let card = $('#update-card');
+  const i = UPD.info;
+  const want = i && (UPD.phase || ((i.updated || i.available || i.peer_version) && UPD.dismissed !== updKey(i)));
+  if (!want) { if (card) card.remove(); return; }
+  if (!card) {
+    card = document.createElement('div');
+    card.id = 'update-card';
+    card.className = 'update-card';
+    document.body.appendChild(card);
+  }
+  let title;
+  let text;
+  let btns = '';
+  if (UPD.phase === 'pulling') {
+    title = '업데이트를 받는 중…';
+    text = '잠시만 기다려 주세요.';
+  } else if (UPD.phase === 'restarting') {
+    title = '다시 켜는 중…';
+    text = '곧 새 버전으로 다시 열려요.';
+  } else if (i.updated) {
+    title = '업데이트를 받았어요';
+    if (i.native) {
+      text = UPD.note || '앱을 다시 켜면 새 버전이 적용돼요.';
+      btns = '<button class="btn primary" id="upd-restart">지금 다시 켜기</button><button class="btn ghost" id="upd-later">나중에</button>';
+    } else {
+      text = '앱을 닫고 다시 켜면 새 버전이 적용돼요.';
+      btns = '<button class="btn ghost" id="upd-later">닫기</button>';
+    }
+  } else if (i.available) {
+    title = '새 버전이 있어요' + (i.latest && i.latest !== i.current ? ` (${i.current} → ${i.latest})` : '');
+    text = i.can_update
+      ? '[업데이트]를 누르면 GitHub에서 받아요. 핀과 대화는 그대로예요.'
+      : 'git으로 설치하지 않아서 자동 업데이트는 안 돼요. GitHub에서 새 파일을 받아 주세요.';
+    if (i.can_update) btns = '<button class="btn primary" id="upd-go">업데이트</button>';
+    btns += '<button class="btn ghost" id="upd-later">나중에</button>';
+  } else {
+    title = `${i.peer_name || '다른 컴퓨터'}에 새 버전이 있어요`;
+    text = `${i.peer_name || '다른 컴퓨터'}: ${i.peer_version}, 이 컴퓨터: ${i.current}. GitHub에 올라왔는지 확인해 볼까요?`;
+    btns = '<button class="btn" id="upd-check">확인</button><button class="btn ghost" id="upd-later">나중에</button>';
+  }
+  const busy = UPD.phase ? '<span class="spinner small"></span>' : '';
+  card.innerHTML = `<div class="upd-title">${busy}${esc(title)}</div><div class="upd-text">${esc(text)}</div>
+    ${btns ? `<div class="upd-btns">${btns}</div>` : ''}`;
+  const on = (id, fn) => { const b = $('#' + id); if (b) b.onclick = fn; };
+  on('upd-go', startUpdate);
+  on('upd-restart', restartApp);
+  on('upd-later', () => { UPD.dismissed = updKey(i); paintUpdate(); });
+  on('upd-check', async () => {
+    try { UPD.info = await post('/api/update/check'); } catch (e) { toast(e.message, true); }
+    if (UPD.info && !UPD.info.available && !UPD.info.updated) {
+      toast(UPD.info.error ? UPD.info.error : '아직 GitHub에는 새 버전이 없어요. 그 컴퓨터에서 먼저 올려야 해요.', !!UPD.info.error, 6000);
+      UPD.dismissed = updKey(UPD.info);
+    }
+    paintUpdate();
+  });
+}
+
+async function startUpdate() {
+  UPD.phase = 'pulling';
+  paintUpdate();
+  try {
+    const r = await post('/api/update/apply');
+    if (!r.ok) toast(r.message, true, 10000);
+    else UPD.note = r.message;
+    UPD.info = await api('/api/update');
+  } catch (e) {
+    toast(e.message, true);
+  }
+  UPD.phase = '';
+  paintUpdate();
+}
+
+async function restartApp() {
+  if (Object.keys(S.jobs).length) {
+    const ok = await confirmDialog('아직 진행 중인 답변이나 검토가 있어요. 다시 켜면 멈춰요. 그래도 다시 켤까요?', '다시 켜기');
+    if (!ok) return;
+  }
+  UPD.phase = 'restarting';
+  paintUpdate();
+  try {
+    const r = await post('/api/update/restart');
+    if (!r.ok) { UPD.phase = ''; toast(r.message, true, 6000); paintUpdate(); }
+  } catch (e) { /* 창이 닫히는 중이에요 */ }
+}
+
 async function boot() {
   const params = new URLSearchParams(location.search);
   const t = params.get('t');
@@ -2483,6 +2583,10 @@ async function boot() {
   S.dataVersion = S.state.data_version;
   checkSync();
   setInterval(checkSync, 15000);
+  // 새 버전이 있는지 (서버가 GitHub를 확인한 결과를) 가끔 물어봐요
+  setTimeout(checkUpdate, 8000);
+  setTimeout(checkUpdate, 30000);
+  setInterval(checkUpdate, 10 * 60 * 1000);
   if (S.state.needs_setup) showSetup();
   else showLibrary();
 }

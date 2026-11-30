@@ -25,7 +25,7 @@ if sys.stderr is None:
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from studypin import ai, config, db, server, sync  # noqa: E402
+from studypin import ai, config, db, server, sync, updater  # noqa: E402
 
 log = logging.getLogger("studypin")
 
@@ -250,6 +250,7 @@ def main() -> None:
     url = server.app_url()
     log.info("StudyPin %s 시작: 데이터 폴더 %s", config.APP_VERSION, config.DATA_DIR)
     sync.reconfigure()  # 설정에 따라 동기화 서버(맥미니) 또는 동기화 루프(그램)를 켜요
+    updater.start_background()  # GitHub에 새 버전이 있는지 가끔 확인해요
 
     try:
         if args.server:
@@ -269,6 +270,11 @@ def main() -> None:
         httpd.shutdown()
         db.close()
         log.info("StudyPin 종료")
+        if server.RESTART:
+            try:
+                updater.relaunch()
+            except Exception:
+                log.exception("다시 켜기 실패")
 
 
 if __name__ == "__main__":

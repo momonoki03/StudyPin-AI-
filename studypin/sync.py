@@ -438,6 +438,7 @@ _status: dict = {
     "recv": 0,
     "sent": 0,
     "peer_name": "",
+    "peer_version": "",  # 상대 기기의 앱 버전
     "syncing": False,
 }
 
@@ -700,7 +701,8 @@ def _host_exchange(dev: str, req: dict) -> dict:
         out = changes_since(since)
         db.save_peer(peer_id, name=str(req.get("from_name") or "")[:40], recv_rev=int(changes.get("rev") or 0),
                      sent_rev=since, last_sync=time.time(), last_error=None)
-    _set_status(last_sync=time.time(), recv=res["applied"], peer_name=str(req.get("from_name") or ""))
+    _set_status(last_sync=time.time(), recv=res["applied"], peer_name=str(req.get("from_name") or ""),
+                peer_version=str(req.get("app_version") or "")[:20])
     return {"device_id": db.device_id(), "device_name": device_name(), "changes": out,
             "ack_rev": int(changes.get("rev") or 0), "applied": res["applied"]}
 
@@ -1109,11 +1111,13 @@ def sync_once(timeout: float = REQUEST_TIMEOUT) -> dict:
             if sent > db.current_rev():
                 sent = 0
             name = str(info.get("device_name") or "기준 컴퓨터")
+            _set_status(peer_version=str(info.get("app_version") or "")[:20])
             got = given = 0
             for _ in range(MAX_ROUNDS):
                 out = changes_since(sent)
                 resp = _request(host, port, key, "POST", "/sync/exchange",
-                                {"from": db.device_id(), "from_name": device_name(), "changes": out, "since": recv},
+                                {"from": db.device_id(), "from_name": device_name(), "changes": out, "since": recv,
+                                 "app_version": config.APP_VERSION},
                                 timeout)
                 incoming = resp.get("changes") or {}
                 res = apply_changes(incoming)

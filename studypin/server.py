@@ -12,19 +12,21 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from . import ai, config, db, library, pdfdoc, sync
+from . import ai, config, db, library, pdfdoc, sync, updater
 
 log = logging.getLogger("studypin.server")
 
 TOKEN = secrets.token_urlsafe(24)
 PORT = 0
 WINDOW = None  # pywebview 창 (네이티브 모드일 때)
+RESTART = False  # True면 앱이 꺼진 뒤 새로 켜요 (업데이트 후)
 NATIVE = False
 LAST_HEARTBEAT = 0.0
 
@@ -634,6 +636,52 @@ def r_cancel(h, body, job_id):
 @route("POST", "/api/test_ai")
 def r_test(h, body):
     return ai.test_connection(config.get())
+
+
+# ---- 업데이트
+
+def _update_out() -> dict:
+    out = updater.status()
+    peer = sync.status()
+    pv = peer.get("peer_version")
+    if pv and updater.newer(pv, config.APP_VERSION):
+        out["peer_version"] = pv
+        out["peer_name"] = peer.get("peer_name") or "다른 컴퓨터"
+    out["native"] = NATIVE
+    return out
+
+
+@route("GET", "/api/update")
+def r_update(h, body):
+    return _update_out()
+
+
+@route("POST", "/api/update/check")
+def r_update_check(h, body):
+    updater.check()
+    return _update_out()
+
+
+@route("POST", "/api/update/apply")
+def r_update_apply(h, body):
+    return updater.apply()
+
+
+@route("POST", "/api/update/restart")
+def r_update_restart(h, body):
+    global RESTART
+    if WINDOW is None:
+        return {"ok": False, "message": "이 창은 자동으로 다시 켤 수 없어요. 앱을 닫고 다시 켜 주세요."}
+    RESTART = True
+
+    def _close():
+        time.sleep(0.5)  # 화면이 응답을 받을 시간을 줘요
+        try:
+            WINDOW.destroy()
+        except Exception:
+            log.exception("창 닫기 실패")
+    threading.Thread(target=_close, daemon=True).start()
+    return {"ok": True}
 
 
 @route("POST", "/api/fullscreen")
