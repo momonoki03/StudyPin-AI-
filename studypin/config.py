@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "StudyPin"
-APP_VERSION = "0.3.0"
+APP_VERSION = "0.3.1"
 
 # 앱 코드가 있는 폴더 (StudyPin/)
 BASE_DIR = Path(__file__).resolve().parent.parent

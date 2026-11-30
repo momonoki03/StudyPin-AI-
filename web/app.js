@@ -1928,7 +1928,7 @@ function syncLevel(st) {
 function syncLine(st) {
   if (!st || st.role === 'off') return '';
   const bad = ['auth', 'clock', 'error', 'setup'].includes(st.state);
-  if (st.syncing) return '동기화하는 중이에요…';
+  if (st.syncing) return st.message && st.message.startsWith('교안') ? st.message : '동기화하는 중이에요…';
   if (bad) return st.message || '동기화하지 못했어요.';
   const last = st.last_sync ? `마지막 동기화: ${timeAgo(st.last_sync)}` : '';
   if (st.role === 'host') {
@@ -1936,7 +1936,8 @@ function syncLine(st) {
   }
   if (st.state === 'offline') return [st.peer_name ? `${st.peer_name}에 연결되지 않음` : '기준 컴퓨터에 연결되지 않음', last].filter(Boolean).join(' · ');
   if (!last) return st.message || '아직 동기화하지 않았어요.';
-  return `${last} · 받은 변경 ${st.recv || 0} · 보낸 변경 ${st.sent || 0}`;
+  const files = (st.files_recv || st.files_sent) ? ` · 교안 받음 ${st.files_recv || 0} · 보냄 ${st.files_sent || 0}` : '';
+  return `${last} · 받은 변경 ${st.recv || 0} · 보낸 변경 ${st.sent || 0}${files}${st.message ? ' · ' + st.message : ''}`;
 }
 
 function paintSyncDots() {
@@ -2164,7 +2165,8 @@ function bindSyncSection(m) {
       const r = await post('/api/sync/now');
       const res = r.result || {};
       applySyncStatus(r);
-      if (res.ok) result('ok', `${res.peer_name || '기준 컴퓨터'}와 맞췄어요. 받은 변경 ${res.recv} · 보낸 변경 ${res.sent}`);
+      if (res.ok) result(res.files_note ? 'bad' : 'ok', `${res.peer_name || '기준 컴퓨터'}와 맞췄어요. 받은 변경 ${res.recv} · 보낸 변경 ${res.sent}`
+        + ` · 교안 받음 ${res.files_recv || 0} · 보냄 ${res.files_sent || 0}${res.files_note ? ' (' + res.files_note + ')' : ''}`);
       else result('bad', res.message || '동기화하지 못했어요.');
     } catch (e) {
       result('bad', e.message);

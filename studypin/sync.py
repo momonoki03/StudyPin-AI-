@@ -13,8 +13,10 @@ import hmac
 import ipaddress
 import json
 import logging
+import os
 import re
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
@@ -23,9 +25,10 @@ import time
 import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
 
-from . import ai, config, db
+from . import ai, config, db, library, pdfdoc
 
 log = logging.getLogger("studypin.sync")
 
@@ -43,6 +46,8 @@ REQUEST_TIMEOUT = 15.0
 FIRST_DELAY = 10  # 앱 시작 후 첫 동기화까지
 INTERVAL = 60  # 평소 동기화 간격
 MAX_INTERVAL = 300  # 계속 실패할 때 최대 간격
+FILE_TIMEOUT = 60.0  # 교안 파일을 주고받을 때 (한 번 읽고 쓰는 데 기다리는 시간)
+FILE_RETRY = 1800  # 받거나 보내지 못한 교안은 30분 뒤에 다시 해 봐요
 
 # 보내는 칸 (정수 id, path, session_* 은 보내지 않아요)
 _COLUMNS = {
@@ -107,16 +112,27 @@ def _mac_key(key: str) -> bytes:
     return k.encode("ascii")
 
 
+def sign_hash(key: str, method: str, path: str, ts: str, body_hash: str, nonce: str = "") -> str:
+    """같은 초에 같은 요청을 두 번 보내도 서명이 달라지도록 매번 새 nonce를 함께 서명해요.
+
+    path는 쿼리(?id=…)까지 포함해요. 본문은 sha256 값으로 서명해서, 큰 교안 파일도 한 번에 메모리에 올리지 않아요.
+    """
+    msg = f"{method}\n{path}\n{ts}\n{nonce}\n{body_hash}".encode("utf-8")
+    return hmac.new(_mac_key(key), msg, hashlib.sha256).hexdigest()
+
+
 def sign(key: str, method: str, path: str, ts: str, body: bytes, nonce: str = "") -> str:
-    """같은 초에 같은 요청을 두 번 보내도 서명이 달라지도록 매번 새 nonce를 함께 서명해요."""
-    msg = f"{method}\n{path}\n{ts}\n{nonce}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
+    return sign_hash(key, method, path, ts, hashlib.sha256(body).hexdigest(), nonce)
+
+
+def sign_response_hash(key: str, req_sig: str, body_hash: str) -> str:
+    """응답에도 서명해서, 다른 기기가 기준 컴퓨터인 척 가짜 데이터를 보내지 못하게 해요."""
+    msg = f"RESP\n{req_sig}\n{body_hash}".encode("utf-8")
     return hmac.new(_mac_key(key), msg, hashlib.sha256).hexdigest()
 
 
 def sign_response(key: str, req_sig: str, body: bytes) -> str:
-    """응답에도 서명해서, 다른 기기가 기준 컴퓨터인 척 가짜 데이터를 보내지 못하게 해요."""
-    msg = f"RESP\n{req_sig}\n{hashlib.sha256(body).hexdigest()}".encode("utf-8")
-    return hmac.new(_mac_key(key), msg, hashlib.sha256).hexdigest()
+    return sign_response_hash(key, req_sig, hashlib.sha256(body).hexdigest())
 
 
 # ------------------------------------------------------------ 틀린 키 잠금
@@ -559,9 +575,13 @@ class _HostHandler(BaseHTTPRequestHandler):
             self.wfile.write(data)
 
     def _handle(self, method: str):
+        tmp: Path | None = None
         try:
-            path = urlparse(self.path).path
-            route = {("GET", "/sync/hello"): _host_hello, ("POST", "/sync/exchange"): _host_exchange}.get((method, path))
+            parsed = urlparse(self.path)
+            path = parsed.path
+            route = {("GET", "/sync/hello"): _host_hello, ("POST", "/sync/exchange"): _host_exchange,
+                     ("GET", "/sync/files"): _host_files, ("GET", "/sync/file"): "file_get",
+                     ("POST", "/sync/file"): "file_put"}.get((method, path))
             if route is None:  # 화면 API와 페이지 이미지는 절대 내보내지 않아요
                 self.close_connection = True
                 return self._reply(404, {"error": "not found"})
@@ -569,22 +589,35 @@ class _HostHandler(BaseHTTPRequestHandler):
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 length = -1
-            if length < 0 or length > MAX_BODY:
+            limit = library.MAX_PDF_BYTES if route == "file_put" else MAX_BODY
+            if length < 0 or length > limit:
                 self.close_connection = True
                 return self._reply(413, {"error": "too large"})
-            body = self.rfile.read(length) if length else b""
+            # 본문을 받기 전에 확인할 수 있는 것부터 봐요 (모르는 기기가 큰 파일을 밀어 넣지 못하게)
             key = config.get().get("sync_key") or ""
             dev = self.headers.get("X-SP-Device") or ""
             ts = self.headers.get("X-SP-Time") or ""
             nonce = self.headers.get("X-SP-Nonce") or ""
             sig = (self.headers.get("X-SP-Sign") or "").lower()
-            if not key or not dev or not ts.isdigit() or not sig or not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
-                return self._reply(401, {"error": "unauthorized"})
             now = time.time()
             ip = self.client_address[0] if self.client_address else ""
-            if _is_locked(ip, now):
-                return self._reply(429, {"error": "locked"})
-            if not hmac.compare_digest(sign(key, method, path, ts, body, nonce), sig):
+            early = None
+            if not key or not dev or not ts.isdigit() or not sig or not re.fullmatch(r"[0-9a-f]{16,64}", nonce):
+                early = (401, {"error": "unauthorized"})
+            elif _is_locked(ip, now):
+                early = (429, {"error": "locked"})
+            elif route == "file_put" and abs(now - int(ts)) > CLOCK_SKEW:
+                early = (403, {"error": "clock", "server_time": now})
+            if early:
+                self.close_connection = True
+                return self._reply(*early)
+            if route == "file_put":  # 교안 파일은 임시 파일로 받으면서 해시를 계산해요
+                tmp, body_hash = _receive_stream(self.rfile, length)
+                body = b""
+            else:
+                body = self.rfile.read(length) if length else b""
+                body_hash = hashlib.sha256(body).hexdigest()
+            if not hmac.compare_digest(sign_hash(key, method, self.path, ts, body_hash, nonce), sig):
                 _record_fail(ip, now)
                 return self._reply(401, {"error": "unauthorized"})
             if abs(now - int(ts)) > CLOCK_SKEW:
@@ -596,6 +629,13 @@ class _HostHandler(BaseHTTPRequestHandler):
                 if sig in _seen_sigs:  # 같은 요청을 다시 보내는 재사용 공격
                     return self._reply(401, {"error": "unauthorized"})
                 _seen_sigs[sig] = now + CLOCK_SKEW * 2 + 60
+            query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
+            if route == "file_get":
+                return self._send_file(query.get("id") or "", sig, key)
+            if route == "file_put":
+                result = _host_put_file(query, tmp, body_hash)
+                tmp = None
+                return self._reply(200 if result.get("ok") else 400, result, sig, key)
             try:
                 req = json.loads(body.decode("utf-8")) if body else {}
             except ValueError:
@@ -612,6 +652,23 @@ class _HostHandler(BaseHTTPRequestHandler):
                 self._reply(500, {"error": f"기준 컴퓨터에서 오류가 났어요: {e}"})
             except Exception:
                 pass
+        finally:
+            _unlink(tmp)
+
+    def _send_file(self, doc_id: str, req_sig: str, key: str):
+        path = library.resolve(doc_id) if _DOC_ID.match(doc_id or "") else None
+        if not path:
+            return self._reply(404, {"error": "no file"}, req_sig, key)
+        size = os.path.getsize(path)
+        file_hash = _hash_path(path)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/pdf")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-SP-Sign", sign_response_hash(key, req_sig, file_hash))
+        self.end_headers()
+        with open(path, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 1 << 20)
 
 
 def _host_hello(dev: str, req: dict) -> dict:
@@ -633,6 +690,148 @@ def _host_exchange(dev: str, req: dict) -> dict:
     _set_status(last_sync=time.time(), recv=res["applied"], peer_name=str(req.get("from_name") or ""))
     return {"device_id": db.device_id(), "device_name": device_name(), "changes": out,
             "ack_rev": int(changes.get("rev") or 0), "applied": res["applied"]}
+
+
+# ================================================================== 교안 파일 주고받기
+# 교안 id는 파일 내용의 sha256 앞 24자리라서, 받은 파일이 그 id와 맞는지 확인하면 중간에 바뀌거나 깨지지 않은 걸 알 수 있어요.
+
+_tmp_lock = threading.Lock()
+
+
+def _tmp_dir() -> Path:
+    d = config.DATA_DIR / "sync_tmp"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+def _unlink(p: Path | None) -> None:
+    if p is not None:
+        try:
+            p.unlink()
+        except OSError:
+            pass
+
+
+def _hash_path(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _receive_stream(stream, length: int) -> tuple[Path, str]:
+    """stream에서 length 바이트를 임시 파일로 받으면서 sha256을 계산해요."""
+    tmp = _tmp_dir() / f"recv-{secrets.token_hex(8)}.part"
+    h = hashlib.sha256()
+    remaining = length
+    try:
+        with open(tmp, "wb") as f:
+            while remaining > 0:
+                chunk = stream.read(min(1 << 20, remaining))
+                if not chunk:
+                    raise SyncError("offline", "교안 파일을 끝까지 받지 못했어요.")
+                f.write(chunk)
+                h.update(chunk)
+                remaining -= len(chunk)
+    except BaseException:
+        _unlink(tmp)
+        raise
+    return tmp, h.hexdigest()
+
+
+def library_files() -> list[dict]:
+    """이 컴퓨터 교안 폴더의 PDF 목록 (id, 폴더, 파일 이름, 크기). 교안 폴더가 없으면 빈 목록."""
+    try:
+        res = library.scan()
+    except Exception:
+        log.exception("교안 폴더를 읽지 못했어요")
+        return []
+    if not res.get("ok"):
+        return []
+    return [{"id": d["id"], "folder": d["folder"], "name": d["file"], "size": d["size"]}
+            for d in res["docs"] if not d.get("error")]
+
+
+def _clean_folder(folder) -> str:
+    """받은 폴더 경로를 이 컴퓨터에서 써도 되는 이름들로만 남겨요. 이상하면 맨 위 폴더에 둬요."""
+    parts = []
+    for part in str(folder or "").replace("\\", "/").split("/")[:8]:
+        if not part:
+            continue
+        try:
+            parts.append(library.validate_name(part))
+        except library.ApiError:
+            return ""
+    return "/".join(parts)
+
+
+def save_received_pdf(tmp: Path, body_hash: str, doc_id: str, folder: str, name: str) -> str:
+    """받은 임시 파일을 교안 폴더의 같은 위치에 넣어요. 돌려주는 값: 'saved' | 'exists'. 문제가 있으면 SyncError.
+
+    tmp는 이 함수가 옮기거나 지워요.
+    """
+    try:
+        if not _DOC_ID.match(doc_id or "") or body_hash[:24] != doc_id:
+            raise SyncError("error", "받은 교안 파일이 깨졌어요 (내용이 id와 달라요).")
+        with open(tmp, "rb") as f:
+            if not f.read(5).startswith(b"%PDF-"):
+                raise SyncError("error", "받은 파일이 PDF가 아니에요.")
+        try:
+            root = library.root_dir()
+        except library.ApiError:
+            raise SyncError("setup", "이 컴퓨터에 교안 폴더가 정해지지 않았어요.")
+        with _tmp_lock:
+            if library.resolve(doc_id):
+                return "exists"
+            dest = library.safe_join(root, _clean_folder(folder))
+            dest.mkdir(parents=True, exist_ok=True)
+            fname = library.safe_filename(Path(str(name or "").replace("\\", "/")).name)
+            if not fname.lower().endswith(".pdf"):
+                fname += ".pdf"
+            target = library.unique_dest(dest, fname)
+            part = dest / f".~sync-{secrets.token_hex(6)}.part"
+            try:
+                shutil.move(str(tmp), str(part))
+                os.replace(part, target)
+            finally:
+                _unlink(part)
+            try:
+                pdfdoc.page_count(str(target))
+            except pdfdoc.PdfError:
+                _unlink(target)
+                raise SyncError("error", "받은 교안 파일을 열 수 없어요.")
+            log.info("교안을 받았어요: %s", library.rel_of(root, target))
+        return "saved"
+    finally:
+        _unlink(tmp)
+
+
+def _after_files_saved() -> None:
+    try:
+        library.scan()
+    except Exception:
+        log.exception("교안 폴더를 다시 읽지 못했어요")
+    db.bump_data_version()
+
+
+def _host_files(dev: str, req: dict) -> dict:
+    try:
+        library.root_dir()
+        can_receive = True
+    except library.ApiError:
+        can_receive = False
+    return {"files": library_files(), "can_receive": can_receive, "max_bytes": library.MAX_PDF_BYTES}
+
+
+def _host_put_file(query: dict, tmp: Path, body_hash: str) -> dict:
+    try:
+        r = save_received_pdf(tmp, body_hash, query.get("id") or "", query.get("folder") or "", query.get("name") or "")
+    except SyncError as e:
+        return {"ok": False, "error": e.message}
+    if r == "saved":
+        _after_files_saved()
+    return {"ok": True, "result": r}
 
 
 class _DualStackServer(ThreadingHTTPServer):
@@ -735,6 +934,129 @@ def _request(host: str, port: int, key: str, method: str, path: str, obj: dict |
     return out
 
 
+def _signed_headers(key: str, method: str, path: str, body_hash: str) -> tuple[dict, str]:
+    ts = str(int(time.time()))
+    nonce = secrets.token_hex(16)
+    sig = sign_hash(key, method, path, ts, body_hash, nonce)
+    return {"X-SP-Device": db.device_id(), "X-SP-Time": ts, "X-SP-Nonce": nonce, "X-SP-Sign": sig}, sig
+
+
+def _url(host: str, port: int, path: str) -> str:
+    netloc = f"[{host}]" if ":" in host else host
+    return f"http://{netloc}:{port}{path}"
+
+
+def _http_error(e: urllib.error.HTTPError) -> SyncError:
+    try:
+        info = json.loads(e.read(65536).decode("utf-8"))
+    except Exception:
+        info = {}
+    if e.code in (401, 429):
+        return SyncError("auth", "동기화 키가 맞지 않아요." if e.code == 401 else "기준 컴퓨터가 잠깐 막았어요.")
+    if e.code == 404:
+        return SyncError("error", "기준 컴퓨터에 그 교안이 없어요." if info.get("error") == "no file"
+                         else "기준 컴퓨터가 교안 주고받기를 지원하지 않아요. 기준 컴퓨터의 StudyPin을 업데이트해 주세요.")
+    if e.code == 413:
+        return SyncError("error", "교안 파일이 너무 커요.")
+    return SyncError("error", info.get("error") or f"기준 컴퓨터가 오류를 돌려줬어요 ({e.code}).")
+
+
+def download_file(host: str, port: int, key: str, f: dict) -> str:
+    path = "/sync/file?id=" + quote(f["id"], safe="")
+    headers, sig = _signed_headers(key, "GET", path, hashlib.sha256(b"").hexdigest())
+    req = urllib.request.Request(_url(host, port, path), method="GET", headers=headers)
+    try:
+        with _opener.open(req, timeout=FILE_TIMEOUT) as resp:
+            length = int(resp.headers.get("Content-Length") or -1)
+            if length < 0 or length > library.MAX_PDF_BYTES:
+                raise SyncError("error", "교안 파일 크기를 알 수 없거나 너무 커요.")
+            rsig = (resp.headers.get("X-SP-Sign") or "").lower()
+            tmp, body_hash = _receive_stream(resp, length)
+    except urllib.error.HTTPError as e:
+        raise _http_error(e)
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError):
+        raise SyncError("offline", "교안을 받는 중에 연결이 끊겼어요.")
+    if not hmac.compare_digest(sign_response_hash(key, sig, body_hash), rsig):
+        _unlink(tmp)
+        raise SyncError("auth", "기준 컴퓨터의 응답을 확인하지 못했어요.")
+    return save_received_pdf(tmp, body_hash, f["id"], f.get("folder") or "", f.get("name") or "")
+
+
+def upload_file(host: str, port: int, key: str, f: dict, local_path: str) -> str:
+    path = ("/sync/file?id=" + quote(f["id"], safe="") + "&folder=" + quote(f.get("folder") or "", safe="")
+            + "&name=" + quote(f.get("name") or "", safe=""))
+    size = os.path.getsize(local_path)
+    headers, sig = _signed_headers(key, "POST", path, _hash_path(local_path))
+    headers.update({"Content-Type": "application/pdf", "Content-Length": str(size)})
+    try:
+        with open(local_path, "rb") as body:
+            req = urllib.request.Request(_url(host, port, path), data=body, method="POST", headers=headers)
+            with _opener.open(req, timeout=FILE_TIMEOUT) as resp:
+                data = resp.read(65536)
+                rsig = (resp.headers.get("X-SP-Sign") or "").lower()
+    except urllib.error.HTTPError as e:
+        raise _http_error(e)
+    except (urllib.error.URLError, socket.timeout, TimeoutError, ConnectionError, OSError):
+        raise SyncError("offline", "교안을 보내는 중에 연결이 끊겼어요.")
+    if not hmac.compare_digest(sign_response(key, sig, data), rsig):
+        raise SyncError("auth", "기준 컴퓨터의 응답을 확인하지 못했어요.")
+    out = json.loads(data.decode("utf-8"))
+    return str(out.get("result") or "")
+
+
+_file_failed: dict[str, float] = {}  # 교안 id -> 마지막으로 실패한 시각
+
+
+def sync_files(host: str, port: int, key: str) -> dict:
+    """기준 컴퓨터와 교안 PDF를 맞춰요. 한쪽에만 있는 파일을 같은 폴더, 같은 이름으로 복사해요.
+
+    지우거나 옮긴 것은 따라가지 않아요 (없는 쪽에 다시 복사돼요).
+    """
+    try:
+        library.root_dir()
+    except library.ApiError:
+        return {"got": 0, "gave": 0, "errors": 0, "skipped": "이 컴퓨터에 교안 폴더가 정해지지 않았어요."}
+    try:
+        remote = _request(host, port, key, "GET", "/sync/files", None, REQUEST_TIMEOUT)
+    except SyncError as e:
+        if e.kind == "error":  # 예전 버전 기준 컴퓨터 (교안 주고받기 없음)
+            return {"got": 0, "gave": 0, "errors": 0, "skipped": "기준 컴퓨터의 StudyPin이 교안 주고받기를 지원하지 않아요."}
+        raise
+    theirs = [f for f in (remote.get("files") or []) if isinstance(f, dict) and _DOC_ID.match(str(f.get("id") or ""))]
+    mine = library_files()
+    my_ids = {f["id"] for f in mine}
+    their_ids = {f["id"] for f in theirs}
+    now = time.time()
+    todo_get = [f for f in theirs if f["id"] not in my_ids and now - _file_failed.get(f["id"], 0) > FILE_RETRY]
+    todo_put = [] if not remote.get("can_receive") else \
+        [f for f in mine if f["id"] not in their_ids and now - _file_failed.get(f["id"], 0) > FILE_RETRY]
+    got = gave = errors = 0
+    total = len(todo_get) + len(todo_put)
+    done = 0
+    for kind, f in [("get", f) for f in todo_get] + [("put", f) for f in todo_put]:
+        done += 1
+        _set_status(message=f"교안 {'받는' if kind == 'get' else '보내는'} 중 ({done}/{total}): {f.get('name')}")
+        try:
+            if kind == "get":
+                if int(f.get("size") or 0) > library.MAX_PDF_BYTES:
+                    raise SyncError("error", "300MB보다 큰 교안이에요.")
+                got += download_file(host, port, key, f) == "saved"
+            else:
+                local = library.resolve(f["id"])
+                if local:
+                    gave += upload_file(host, port, key, f, local) == "saved"
+                    log.info("교안을 보냈어요: %s", f"{f['folder']}/{f['name']}".lstrip("/"))
+        except SyncError as e:
+            if e.kind in ("offline", "auth"):
+                raise
+            errors += 1
+            _file_failed[f["id"]] = time.time()
+            log.warning("교안 %s 실패 (%s): %s", "받기" if kind == "get" else "보내기", f.get("name"), e.message)
+    if got:
+        _after_files_saved()
+    return {"got": got, "gave": gave, "errors": errors}
+
+
 def _client_target(host_text: str | None = None, key: str | None = None) -> tuple[str, int, str]:
     s = config.get()
     key = key if key is not None else s.get("sync_key") or ""
@@ -789,10 +1111,15 @@ def sync_once(timeout: float = REQUEST_TIMEOUT) -> dict:
                 db.save_peer(peer_id, name=name, recv_rev=recv, sent_rev=sent, last_sync=time.time(), last_error=None)
                 if not (out.get("has_more") or incoming.get("has_more")):
                     break
-            _set_status(state="ok", message="", last_sync=time.time(), recv=got, sent=given, peer_name=name)
+            files = sync_files(host, port, key)
+            msg = files.get("skipped") or (f"교안 {files['errors']}개를 주고받지 못했어요. 30분 뒤에 다시 해 봐요."
+                                            if files["errors"] else "")
+            _set_status(state="ok", message=msg, last_sync=time.time(), recv=got, sent=given, peer_name=name,
+                        files_recv=files["got"], files_sent=files["gave"])
             if got or given:
                 log.info("동기화: 받은 변경 %s, 보낸 변경 %s", got, given)
-            return {"ok": True, "recv": got, "sent": given, "peer_name": name}
+            return {"ok": True, "recv": got, "sent": given, "peer_name": name,
+                    "files_recv": files["got"], "files_sent": files["gave"], "files_note": msg}
         except SyncError as e:
             _set_status(state=e.kind, message=e.message)
             raise

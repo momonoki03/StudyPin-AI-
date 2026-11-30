@@ -315,6 +315,66 @@ class SyncTest(unittest.TestCase):
         r = self.client.post("/api/sync/test", {})
         self.assertTrue(r["ok"], r)
 
+    def test_10_files(self):
+        # 그램은 자기 교안 폴더를 따로 써요: 과목 폴더 안에 맥미니에 없는 교안이 하나 있어요
+        lib2 = self.tmp / "lib_client"
+        (lib2 / "과목A").mkdir(parents=True)
+        mine = lib2 / "과목A" / "그램 교안.pdf"
+        make_pdf(mine, pages=3)
+        mine_id = library.hash_file(mine)
+        self.client.post("/api/settings", {"library_dir": str(lib2)})
+        host_lib = self.tmp / "lib"
+
+        res = self.sync()
+        self.assertEqual((res["files_recv"], res["files_sent"]), (1, 1), res)
+        got = lib2 / "테스트 교안.pdf"
+        self.assertTrue(got.is_file())
+        self.assertEqual(library.hash_file(got), self.doc_id)
+        sent = host_lib / "과목A" / "그램 교안.pdf"
+        self.assertTrue(sent.is_file())
+        self.assertEqual(library.hash_file(sent), mine_id)
+        # 양쪽 목록에 바로 보이고, 그램에서도 기존 핀이 그 교안에 붙어 있어요
+        self.assertIn(mine_id, {d["id"] for d in self.host.get("/api/library")["docs"]})
+        self.assertIn(self.doc_id, {d["id"] for d in self.client.get("/api/library")["docs"]})
+        d = self.client.get(f"/api/doc?id={self.doc_id}")
+        self.assertEqual((d["file"], len(d["pages"])), ("테스트 교안.pdf", 10))
+        self.assertEqual(len(d["pins"]), len(self.host.get(f"/api/doc?id={self.doc_id}&pins_only=1")["pins"]))
+        # 다시 맞춰도 또 보내지 않아요
+        res = self.sync()
+        self.assertEqual((res["files_recv"], res["files_sent"]), (0, 0), res)
+        self.assertEqual(sorted(p.name for p in lib2.rglob("*.pdf")), ["그램 교안.pdf", "테스트 교안.pdf"])
+        self.assertFalse([p for p in host_lib.rglob(".~*")] + [p for p in lib2.rglob(".~*")])
+
+        # 내용이 id와 다른 파일, 폴더 밖으로 나가려는 경로는 받지 않아요
+        body = mine.read_bytes()
+        for query in (f"id={'0' * 24}&folder=&name=fake.pdf",
+                      f"id={mine_id}&folder=..%2F..%2Fescape&name=x.pdf"):
+            path = "/sync/file?" + query
+            ts, nonce = str(int(time.time())), secrets.token_hex(16)
+            import hashlib
+            sig = sync.sign_hash(self.key, "POST", path, ts, hashlib.sha256(body).hexdigest(), nonce)
+            req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=body, method="POST",
+                                         headers={"X-SP-Device": "0" * 32, "X-SP-Time": ts, "X-SP-Nonce": nonce,
+                                                  "X-SP-Sign": sig, "Content-Type": "application/pdf"})
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    status, out = r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                status, out = e.code, json.loads(e.read() or b"{}")
+            if query.startswith("id=" + "0"):
+                self.assertEqual(status, 400, out)
+            else:  # 이미 있는 교안이라 저장하지 않아요
+                self.assertEqual((status, out.get("result")), (200, "exists"), out)
+        self.assertFalse((self.tmp / "escape").exists())
+        self.assertFalse(list(host_lib.rglob("fake*.pdf")))
+        # 서명 없이 교안을 받아 가거나 목록을 볼 수 없어요
+        for path in (f"/sync/file?id={self.doc_id}", "/sync/files"):
+            try:
+                urllib.request.urlopen(f"http://127.0.0.1:{self.port}{path}", timeout=5)
+                self.fail(path)
+            except urllib.error.HTTPError as e:
+                self.assertEqual(e.code, 401, path)
+
     def test_99_digit_key_and_lockout(self):
         k = sync.generate_key()
         self.assertRegex(k, r"^\d{4}-\d{4}-\d{4}$")
