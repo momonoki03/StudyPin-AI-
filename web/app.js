@@ -79,7 +79,54 @@ const S = {
   pinsHidden: false, // 페이지 위의 핀 숨기기 (고른 핀만 보여요)
   draft: null,
   pageSrc: '',
+  cmpTier: 'auto', // 핀 질문 창에서 고른 단계 (보내고 나면 다시 자동)
+  thTier: 'auto', // 대화창 입력칸에서 고른 단계
 };
+
+// ------------------------------------------------------------------ 질문 수준별 모델
+const TIER_CHIPS = [
+  ['auto', '자동', '질문을 보고 알맞은 모델을 골라요'],
+  ['light', '가볍게', 'Haiku · 용어, 기호처럼 짧은 질문'],
+  ['normal', '보통', 'Sonnet · 대부분의 설명'],
+  ['deep', '깊게', 'Opus · 증명, 유도, 단계별 풀이 (사용량이 많아요)'],
+];
+
+// 설정이 '자동'이고 Claude를 쓸 때만 단계를 골라요 (로컬 AI, '항상 같은 모델'은 아니에요)
+function routingOn() {
+  const s = S.settings || {};
+  return s.model_mode !== 'fixed' && s.backend !== 'local';
+}
+
+function tierChipsHtml(selected) {
+  if (!routingOn()) return '';
+  return TIER_CHIPS.map(([v, label, tip]) =>
+    `<button type="button" class="tier-chip ${v === selected ? 'on' : ''}" data-tier="${v}" title="${esc(tip)}">${label}</button>`).join('');
+}
+
+// box 안에 칩을 그리고, 누르면 onPick(단계)을 불러요
+function paintTierChips(box, selected, onPick) {
+  if (!box) return;
+  box.innerHTML = tierChipsHtml(selected);
+  box.classList.toggle('hidden', !box.innerHTML);
+  box.querySelectorAll('.tier-chip').forEach((b) => {
+    b.onclick = () => { onPick(b.dataset.tier); paintTierChips(box, b.dataset.tier, onPick); };
+  });
+}
+
+// 'claude-sonnet-5-5' → 'Sonnet'
+function modelLabel(model) {
+  const low = (model || '').toLowerCase();
+  const hit = ['haiku', 'sonnet', 'opus'].find((n) => low.includes(n));
+  return hit ? hit[0].toUpperCase() + hit.slice(1) : (model || '');
+}
+
+// 답변 아래의 작은 글씨: "Sonnet · 자동(기본)", "Opus · 증명·유도 질문"
+function tierLine(m) {
+  if (!m.tier) return '';
+  const name = modelLabel(m.model) || { light: '가볍게', normal: '보통', deep: '깊게' }[m.tier] || '';
+  const why = !m.tier_reason || m.tier_reason === '기본' ? '자동(기본)' : m.tier_reason;
+  return `${name} · ${why}`;
+}
 
 // ------------------------------------------------------------------ 서버 통신
 async function api(path, opts = {}) {
@@ -905,6 +952,7 @@ function openComposer(x, y, cx, cy) {
   renderPins();
   const c = $('#composer');
   c.classList.remove('hidden');
+  paintTierChips($('#cmp-tiers'), S.cmpTier, (t) => { S.cmpTier = t; $('#cmp-text').focus(); });
   $('#cmp-page').textContent = S.page + 1;
   const stageRect = $('#stage').getBoundingClientRect();
   const w = c.offsetWidth || 350;
@@ -944,7 +992,9 @@ async function sendComposer() {
   const d = S.draft;
   $('#cmp-send').disabled = true;
   try {
-    const r = await post('/api/pins', { doc_id: S.doc.id, page: d.page, x: d.x, y: d.y, question: q });
+    const r = await post('/api/pins', { doc_id: S.doc.id, page: d.page, x: d.x, y: d.y, question: q,
+      tier: routingOn() ? S.cmpTier : 'auto' });
+    S.cmpTier = 'auto';
     ta.value = '';
     S.draft = null;
     $('#composer').classList.add('hidden');
@@ -1349,6 +1399,7 @@ function messagesHtml() {
   const reviews = new Map();
   t.messages.forEach((m) => { if (m.kind === 'review' && m.review_of) reviews.set(m.review_of, m); });
   let html = t.messages.map((m) => {
+    if (m.kind === 'deeper') return '<div class="msg-note">🔍 더 깊게 다시 요청했어요</div>';
     if (m.role === 'user') return `<div class="msg user"><div class="bubble">${esc(m.content)}</div></div>`;
     if (m.kind === 'review') {
       if (m.verdict !== 'bad') return '';  // 괜찮음은 원래 답의 꼬리표로만 보여요
@@ -1364,6 +1415,14 @@ function messagesHtml() {
   } else if (t.messages.length && t.messages[t.messages.length - 1].role === 'user') {
     const err = S.errors[p.id] || '이 질문에 대한 답변을 받지 못했어요.';
     html += `<div class="msg-error">${esc(err)}<div><button class="btn" id="th-retry">${icon('refresh')} 다시 시도</button></div></div>`;
+  } else if (routingOn()) {
+    // 마지막 답이 끝난 뒤에만, 아직 '깊게'로 답하지 않았을 때 보여요
+    const answers = t.messages.filter((m) => m.kind !== 'review');
+    const last = answers[answers.length - 1];
+    if (last && last.role === 'assistant' && last.tier !== 'deep') {
+      html += `<div class="deeper-row"><button class="btn" id="th-deeper"
+        title="Opus로 더 자세히, 단계별로 다시 답해요. 이 핀은 해결로 표시할 때까지 계속 깊게 답해요 (사용량이 많아요)">🔍 더 깊게 다시 답하기</button></div>`;
+    }
   }
   if (p.flag) {
     html += `<div class="flag-note"><div>⚠️ Claude가 이 핀의 답에서 고칠 부분을 찾았어요. 위의 검토 내용을 읽어 보고 확인을 눌러 주세요.</div>
@@ -1395,7 +1454,9 @@ function renderThread(panel) {
         <textarea id="th-text" rows="1" placeholder="이 핀에 이어서 질문하기…"></textarea>
         <button class="send-btn" id="th-send"></button>
       </div>
+      <div class="tier-chips" id="th-tiers"></div>
     </div>`;
+  paintTierChips($('#th-tiers'), S.thTier, (t) => { S.thTier = t; $('#th-text').focus(); });
   setCrop($('#th-crop'), p.page, p.x, p.y);
   $('#th-back').onclick = backToList;
   $('#th-resolve').onclick = toggleResolved;
@@ -1421,6 +1482,30 @@ function bindMessageButtons() {
   if (retry) retry.onclick = retryPin;
   const ok = $('#th-flag-ok');
   if (ok) ok.onclick = clearFlag;
+  const deeper = $('#th-deeper');
+  if (deeper) deeper.onclick = askDeeper;
+}
+
+// [더 깊게 다시 답하기]: 마지막 답을 '깊게' 단계로 다시 받아요
+async function askDeeper() {
+  const p = S.thread && S.thread.pin;
+  if (!p || S.pinJob[p.id]) return;
+  const btn = $('#th-deeper');
+  if (btn) btn.disabled = true;
+  try {
+    const r = await post(`/api/pins/${p.id}/deeper`);
+    if (S.thread && S.thread.pin.id === p.id && S.thread.messages) S.thread.messages.push(r.message);
+    delete S.errors[p.id];
+    p.status = 'open';
+    p.deep_sticky = 1;
+    replacePin({ id: p.id, status: 'open', answered: false, deep_sticky: 1, msg_count: (p.msg_count || 0) + 1 });
+    trackJob(r.job_id, p.id);
+    renderPins();
+    rerenderMessages(true);
+  } catch (e) {
+    toast(e.message, true);
+    if (btn) btn.disabled = false;
+  }
 }
 
 // "local:gemma-4-e4b" → "로컬 · gemma-4-e4b"
@@ -1441,6 +1526,8 @@ function aiTagsHtml(m, review) {
   if (review && review.verdict === 'bad') html += '<span class="rv-tag bad">⚠ 검토: 고칠 부분 있음</span>';
   else if (review) html += `<span class="rv-tag ok" title="${esc(review.content)}">✓ Claude 검토: 괜찮음</span>`;
   else if (kind === 'local' && m.uid) html += '<span class="rv-tag wait">검토 전</span>';
+  const tl = tierLine(m);
+  if (tl) html += `<span class="tier-tag" title="이 답에 쓴 모델과 고른 이유예요">${esc(tl)}</span>`;
   return `<div class="ai-tags">${html}</div>`;
 }
 
@@ -1493,7 +1580,9 @@ async function sendFollowup() {
   if (!q || !p || S.pinJob[p.id]) return;
   $('#th-send').disabled = true;
   try {
-    const r = await post(`/api/pins/${p.id}/ask`, { question: q });
+    const r = await post(`/api/pins/${p.id}/ask`, { question: q, tier: routingOn() ? S.thTier : 'auto' });
+    S.thTier = 'auto';
+    paintTierChips($('#th-tiers'), S.thTier, (t) => { S.thTier = t; $('#th-text').focus(); });
     ta.value = '';
     autoGrow(ta);
     if (S.thread && S.thread.pin.id === p.id && S.thread.messages) S.thread.messages.push(r.message);
@@ -1639,7 +1728,8 @@ async function finishJob(jobId, snap) {
   else delete S.errors[pinId];
   if (snap.status === 'done' && snap.message_id && S.thread && S.thread.pin.id === pinId && S.thread.messages) {
     if (!S.thread.messages.some((m) => m.id === snap.message_id)) {
-      S.thread.messages.push({ id: snap.message_id, role: 'assistant', content: snap.text, ai: snap.ai });
+      S.thread.messages.push({ id: snap.message_id, role: 'assistant', content: snap.text, ai: snap.ai,
+        model: snap.model, tier: snap.tier, tier_reason: snap.tier_reason });
     }
   }
   if (S.doc) await refreshPins();
@@ -1987,9 +2077,11 @@ function openSettings() {
       <input class="input" id="set-cc-path" value="${esc(s.claude_path || '')}" spellcheck="false"
         placeholder="${esc(detected ? '자동으로 찾았어요: ' + detected : '찾지 못했어요. 경로를 직접 입력해 주세요')}">
       <p class="hint">${detected ? '비워 두면 자동으로 찾은 경로를 써요.' : 'Claude Code를 설치한 뒤 앱을 다시 켜거나, claude.exe 경로를 입력해 주세요.'}</p>
+      <div id="set-cc-fixed">
       <label class="field-label" for="set-cc-model">모델</label>
       <select class="input" id="set-cc-model">${(st.claude_models || ['']).map((v) =>
         `<option value="${esc(v)}" ${s.claude_model === v ? 'selected' : ''}>${v ? esc(v) : 'Claude Code 기본값'}</option>`).join('')}</select>
+      </div>
     </div>
 
     <div class="sub-fields" id="set-api">
@@ -1998,9 +2090,32 @@ function openSettings() {
         placeholder="${s.api_key_set ? '저장된 키가 있어요 (' + esc(s.api_key_hint) + '). 바꾸려면 새로 입력' : 'sk-ant-로 시작하는 키'}">
       ${s.api_key_set ? '<button class="btn ghost" id="set-api-clear" style="margin-top:6px">저장된 키 지우기</button>' : ''}
       <p class="hint">키는 이 컴퓨터의 데이터 폴더에만 저장돼요.</p>
+      <div id="set-api-fixed">
       <label class="field-label" for="set-api-model">모델</label>
       <input class="input" id="set-api-model" list="api-models" value="${esc(s.api_model || '')}" spellcheck="false">
+      </div>
       <datalist id="api-models">${(st.api_models || []).map((v) => `<option value="${esc(v)}">`).join('')}</datalist>
+    </div>
+
+    <div id="set-mode-wrap">
+      <label class="field-label">모델 선택</label>
+      <div class="seg" id="set-mode">
+        <label data-v="auto"><span class="t">자동 (질문 수준에 따라)</span>
+          <span class="d">짧은 질문은 가벼운 모델로, 증명이나 유도는 깊은 모델로 답해서 사용량을 아껴요.</span></label>
+        <label data-v="fixed"><span class="t">항상 같은 모델</span>
+          <span class="d">모든 질문에 위에서 고른 모델 하나만 써요.</span></label>
+      </div>
+      <div class="sub-fields" id="set-tiers">
+        ${['cc', 'api'].map((kind) => `<div class="tier-fields" id="set-tiers-${kind}">
+          ${[['light', '가볍게'], ['normal', '보통'], ['deep', '깊게']].map(([t, label]) => `<label>${label}
+            <input class="input" id="set-${kind}-model-${t}" value="${esc(s[`${kind}_model_${t}`] || '')}" spellcheck="false"
+              ${kind === 'api' ? 'list="api-models"' : ''}></label>`).join('')}</div>`).join('')}
+        <label class="field-label" for="set-summary-tier">요약 노트에 쓸 단계</label>
+        <select class="input" id="set-summary-tier">${[['light', '가볍게'], ['normal', '보통'], ['deep', '깊게']].map(([t, label]) =>
+          `<option value="${t}" ${(s.summary_tier || 'normal') === t ? 'selected' : ''}>${label}</option>`).join('')}</select>
+        <p class="hint">대부분의 질문은 '보통'으로 답해요. 답이 부족하면 답변 아래 [더 깊게]를 누르세요.</p>
+        <p class="hint" id="set-usage"></p>
+      </div>
     </div>
 
     <label class="field-label" for="set-custom">답변 스타일 추가 지시 (선택)</label>
@@ -2022,16 +2137,32 @@ function openSettings() {
   </div>`);
 
   let backend = s.backend || 'claude_code';
+  let mode = s.model_mode === 'fixed' ? 'fixed' : 'auto';
   let clearKey = false;
   const seg = m.querySelector('#set-backend');
+  const modeSeg = m.querySelector('#set-mode');
   const paint = () => {
     seg.querySelectorAll('label').forEach((l) => l.classList.toggle('on', l.dataset.v === backend));
     m.querySelector('#set-cc').classList.toggle('hidden', backend !== 'claude_code');
     m.querySelector('#set-api').classList.toggle('hidden', backend !== 'api');
     m.querySelector('#set-local').classList.toggle('hidden', backend !== 'local');
+    // 모델 선택: 로컬 AI에는 없어요. 자동이면 단계별 모델을, 아니면 원래 있던 모델 칸을 보여 줘요
+    const auto = mode === 'auto';
+    modeSeg.querySelectorAll('label').forEach((l) => l.classList.toggle('on', l.dataset.v === mode));
+    m.querySelector('#set-mode-wrap').classList.toggle('hidden', backend === 'local');
+    m.querySelector('#set-tiers').classList.toggle('hidden', !auto);
+    m.querySelector('#set-tiers-cc').classList.toggle('hidden', backend !== 'claude_code');
+    m.querySelector('#set-tiers-api').classList.toggle('hidden', backend !== 'api');
+    m.querySelector('#set-cc-fixed').classList.toggle('hidden', auto);
+    m.querySelector('#set-api-fixed').classList.toggle('hidden', auto);
   };
   seg.querySelectorAll('label').forEach((l) => { l.onclick = (e) => { e.preventDefault(); backend = l.dataset.v; paint(); }; });
+  modeSeg.querySelectorAll('label').forEach((l) => { l.onclick = (e) => { e.preventDefault(); mode = l.dataset.v; paint(); }; });
   paint();
+  api('/api/usage').then((u) => {
+    const el = m.querySelector('#set-usage');
+    if (el) el.textContent = `이번 달 답변: 가볍게 ${u.tiers.light} · 보통 ${u.tiers.normal} · 깊게 ${u.tiers.deep}`;
+  }).catch(() => {});
 
   m.querySelector('#set-lib-browse').onclick = async () => {
     const p = await chooseFolder(m.querySelector('#set-lib').value);
@@ -2052,8 +2183,13 @@ function openSettings() {
       local_url: m.querySelector('#set-local-url').value.trim(),
       local_model: m.querySelector('#set-local-model').value.trim(),
       custom_instructions: m.querySelector('#set-custom').value,
+      model_mode: mode,
+      summary_tier: m.querySelector('#set-summary-tier').value,
       ...syncUi.payload(),
     };
+    ['cc', 'api'].forEach((kind) => ['light', 'normal', 'deep'].forEach((t) => {
+      payload[`${kind}_model_${t}`] = m.querySelector(`#set-${kind}-model-${t}`).value.trim();
+    }));
     const lib = m.querySelector('#set-lib').value.trim();
     const libChanged = lib && lib !== (s.library_dir || '');
     if (libChanged) payload.library_dir = lib;
@@ -2064,6 +2200,11 @@ function openSettings() {
     applySettings(r.settings);
     S.state.claude_detected = r.claude_detected;
     if (libChanged && S.view === 'library') { S.docs = []; loadLibrary(); }
+    // 모델 선택을 바꾸면 단계 칩과 [더 깊게] 버튼이 보이는지도 바뀌어요
+    if (S.view === 'reader') {
+      renderPanel();
+      if (S.draft) paintTierChips($('#cmp-tiers'), S.cmpTier, (t) => { S.cmpTier = t; });
+    }
     syncUi.saved();
     checkSync();
     return r;

@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "StudyPin"
-APP_VERSION = "0.3.3"
+APP_VERSION = "0.4.0"
 
 # 앱 코드가 있는 폴더 (StudyPin/)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -42,6 +42,15 @@ DEFAULTS: dict = {
     "claude_model": "",
     "api_key": "",
     "api_model": API_MODELS[0],
+    # 질문 수준에 따라 모델 고르기 (0.4.0). 로컬 AI 방식에는 적용하지 않아요.
+    "model_mode": "auto",  # "auto"(자동) | "fixed"(고정: 위의 claude_model / api_model 하나만 사용)
+    "cc_model_light": "haiku",  # Claude Code 방식 단계별 모델 별칭
+    "cc_model_normal": "sonnet",
+    "cc_model_deep": "opus",
+    "api_model_light": "claude-haiku-5-5",
+    "api_model_normal": "claude-sonnet-5-5",
+    "api_model_deep": "claude-opus-5-5",
+    "summary_tier": "normal",  # 요약 노트를 만들 때 쓸 단계
     # 로컬 AI (LM Studio, Ollama 같은 OpenAI 호환 서버)
     "local_url": "http://localhost:1234/v1",
     "local_model": "",  # "" = 서버에 올라온 첫 모델
@@ -57,6 +66,9 @@ DEFAULTS: dict = {
     "sync_key": "",  # 짝 맺기 키 (두 컴퓨터가 같아야 해요)
     "device_name": "",  # 이 기기 이름 ("" = 컴퓨터 이름)
 }
+
+TIERS = ("light", "normal", "deep")  # 가볍게 | 보통 | 깊게
+TIER_MODEL_KEYS = tuple(f"{kind}_model_{tier}" for kind in ("cc", "api") for tier in TIERS)
 
 log = logging.getLogger("studypin.config")
 _lock = threading.RLock()
@@ -98,6 +110,13 @@ def _validate(data: dict) -> dict:
     out["local_url"] = out["local_url"].rstrip("/")[:300]
     if not out["api_model"]:
         out["api_model"] = API_MODELS[0]
+    if out["model_mode"] not in ("auto", "fixed"):
+        out["model_mode"] = "auto"
+    for key in TIER_MODEL_KEYS:  # 모델 값은 비어 있지 않은 짧은 글자여야 해요
+        if not out[key] or len(out[key]) > 80:
+            out[key] = DEFAULTS[key]
+    if out["summary_tier"] not in TIERS:
+        out["summary_tier"] = "normal"
     if out["sync_role"] not in ("off", "host", "client"):
         out["sync_role"] = "off"
     if not 1024 <= out["sync_port"] <= 65535:

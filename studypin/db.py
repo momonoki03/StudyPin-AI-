@@ -110,6 +110,11 @@ _V3_COLUMNS = [
     ("messages", "verdict", "TEXT"),     # 검토 결과: "ok" | "bad"
     ("messages", "review_of", "TEXT"),   # 검토한 답의 uid
     ("pins", "flag", "INTEGER DEFAULT 0"),  # 1 = 검토에서 이상한 답이 나와서 확인이 필요해요
+    # 0.4.0: 질문 수준에 따라 모델 고르기 (messages.kind 에 "deeper" = [더 깊게] 요청이 추가됐어요)
+    ("messages", "model", "TEXT"),        # 실제로 답한 모델 이름
+    ("messages", "tier", "TEXT"),         # "light" | "normal" | "deep"
+    ("messages", "tier_reason", "TEXT"),  # 그 단계를 고른 이유 (화면 표시용)
+    ("pins", "deep_sticky", "INTEGER DEFAULT 0"),  # 1 = [더 깊게]를 쓴 핀. 해결로 표시하면 0
 ]
 
 _V3_INDEXES = """
@@ -340,7 +345,8 @@ def list_pins(doc_id: str) -> list[dict]:
         """
         SELECT p.*,
                (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id) AS msg_count,
-               (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND m.role = 'user') AS q_count,
+               (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND m.role = 'user'
+                AND COALESCE(m.kind, '') != 'deeper') AS q_count,
                (SELECT role FROM messages m WHERE m.pin_id = p.id
                 ORDER BY m.created_at DESC, m.id DESC LIMIT 1) AS last_role,
                (SELECT COUNT(*) FROM messages m WHERE m.pin_id = p.id AND m.role = 'assistant'
@@ -380,9 +386,17 @@ def set_pin_flag(pin_id: int, flag: int) -> None:
 
 
 def set_pin_status(pin_id: int, status: str) -> None:
+    """상태를 바꿔요. 해결로 표시하면 '이 핀은 깊게 답하기'도 풀려요."""
     with _lock:
-        execute("UPDATE pins SET status=?, updated_at=?, rev=?, origin=? WHERE id=?",
-                (status, time.time(), next_rev(), _device_id, pin_id))
+        execute("UPDATE pins SET status=?, deep_sticky = CASE WHEN ? = 'resolved' THEN 0 ELSE deep_sticky END, "
+                "updated_at=?, rev=?, origin=? WHERE id=?",
+                (status, status, time.time(), next_rev(), _device_id, pin_id))
+
+
+def set_deep_sticky(pin_id: int, on: int) -> None:
+    with _lock:
+        execute("UPDATE pins SET deep_sticky=?, updated_at=?, rev=?, origin=? WHERE id=?",
+                (1 if on else 0, time.time(), next_rev(), _device_id, pin_id))
 
 
 def delete_pin(pin_id: int) -> None:
@@ -414,19 +428,30 @@ def list_messages(pin_id: int) -> list[dict]:
 
 
 def add_message(pin_id: int, role: str, content: str, ai: str | None = None, kind: str | None = None,
-                verdict: str | None = None, review_of: str | None = None) -> int:
+                verdict: str | None = None, review_of: str | None = None, model: str | None = None,
+                tier: str | None = None, tier_reason: str | None = None) -> int:
     with _lock:
         now = time.time()
         pin = get_pin(pin_id)
         msg_id = execute(
             "INSERT INTO messages(pin_id, role, content, created_at, uid, pin_uid, rev, origin, ai, kind, verdict, "
-            "review_of) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+            "review_of, model, tier, tier_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pin_id, role, content, now, new_uid(), pin["uid"] if pin else None, next_rev(), _device_id,
-             ai, kind, verdict, review_of),
+             ai, kind, verdict, review_of, model, tier, tier_reason),
         )
         # 핀의 updated_at이 바뀌면 다른 기기와 비교(LWW)할 수 있게 핀도 변경으로 표시해요
         execute("UPDATE pins SET updated_at=?, rev=?, origin=? WHERE id=?", (now, next_rev(), _device_id, pin_id))
         return msg_id
+
+
+def tier_usage(since: float) -> dict[str, int]:
+    """since 이후에 받은 답변 수를 단계별로 세요 (설정 화면의 사용량 요약)."""
+    rows = query(
+        "SELECT tier, COUNT(*) AS n FROM messages WHERE role='assistant' AND kind IS NULL AND tier IS NOT NULL "
+        "AND created_at >= ? GROUP BY tier",
+        (since,),
+    )
+    return {r["tier"]: r["n"] for r in rows}
 
 
 # ---------- 요약 노트 ----------

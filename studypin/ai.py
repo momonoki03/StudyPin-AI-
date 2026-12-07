@@ -48,6 +48,112 @@ class AIError(Exception):
     pass
 
 
+# ---------------------------------------------------------------- 질문 수준에 따라 모델 고르기
+# 아래 키워드 목록은 마음대로 고쳐도 돼요. 대소문자와 띄어쓰기는 무시하고 비교해요.
+
+TIERS = config.TIERS  # ("light", "normal", "deep")
+TIER_NAMES = {"light": "가볍게", "normal": "보통", "deep": "깊게"}
+
+# 하나라도 들어 있으면 '깊게'
+DEEP_KEYWORDS = [
+    "증명", "유도", "도출", "전개", "단계별", "한 단계씩", "처음부터", "자세히", "풀이 과정", "계산 과정",
+    "왜 성립", "성립하는 이유", "엄밀", "derive", "derivation", "prove", "proof", "step by step",
+]
+# 같은 핀에서 이미 질문을 STUCK_MIN_QUESTIONS개 이상 했는데 이 말이 또 나오면 '깊게'
+STUCK_KEYWORDS = ["이해가 안", "이해 안", "모르겠", "헷갈", "다시 설명", "여전히", "아직도", "무슨 말인지"]
+STUCK_MIN_QUESTIONS = 2
+# 짧은 질문에 이 말이 들어 있으면 '가볍게'
+LIGHT_KEYWORDS = [
+    "뜻", "의미", "뭐야", "뭐예요", "무엇", "기호", "읽는 법", "발음", "약자", "약어", "풀네임", "영어로", "한국어로",
+    "번역", "단위",
+]
+LIGHT_MAX_CHARS = 30  # 이 글자 수 이하여야 '가볍게'
+DEEP_MIN_CHARS = 300  # 이 글자 수를 넘으면 '깊게'
+
+# [더 깊게 다시 답하기]를 누르면 대화에 추가되는 요청 (messages.kind = "deeper")
+DEEPER_TEXT = "방금 질문을 더 깊고 자세하게, 단계별로 다시 설명해 주세요. 앞의 설명에서 부족했던 부분을 채워 주세요."
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text or "").lower()
+
+
+def _has_any(text: str, keywords: list[str]) -> bool:
+    return any(_squash(k) in text for k in keywords)
+
+
+def choose_tier(question: str, prior: list[dict], requested: str | None, pin: dict) -> tuple[str, str]:
+    """(단계, 이유) 반환. 이유는 화면 표시와 로그용이에요. 예: ("deep", "증명·유도 질문")
+
+    위에서부터 먼저 맞는 규칙을 써요. requested 는 사용자가 고른 단계("light" | "normal" | "deep"),
+    [더 깊게] 버튼이면 "deeper", 자동이면 None 이에요.
+    """
+    if requested in TIERS:
+        return requested, "직접 선택"
+    if requested == "deeper":
+        return "deep", "더 깊게 요청"
+    if (pin or {}).get("deep_sticky"):
+        return "deep", "이 핀은 깊게 답하는 중"
+    q = (question or "").strip()
+    text = _squash(q)
+    if _has_any(text, DEEP_KEYWORDS):
+        return "deep", "증명·유도 질문"
+    asked = sum(1 for m in prior or [] if m.get("role") == "user" and m.get("kind") != "deeper")
+    if asked >= STUCK_MIN_QUESTIONS and _has_any(text, STUCK_KEYWORDS):
+        return "deep", "여러 번 물어도 이해가 안 됨"
+    if len(q) > DEEP_MIN_CHARS:
+        return "deep", "긴 질문"
+    if len(q) <= LIGHT_MAX_CHARS and _has_any(text, LIGHT_KEYWORDS):
+        return "light", "짧은 용어 질문"
+    return "normal", "기본"
+
+
+def routing_on(settings: dict) -> bool:
+    """질문 수준에 따라 모델을 고르는지. '항상 같은 모델'이거나 로컬 AI면 고르지 않아요."""
+    return settings.get("model_mode") != "fixed" and settings.get("backend") in ("claude_code", "api")
+
+
+def tier_model(settings: dict, tier: str) -> str:
+    kind = "api" if settings.get("backend") == "api" else "cc"
+    return settings.get(f"{kind}_model_{tier}") or config.DEFAULTS[f"{kind}_model_{tier}"]
+
+
+def model_label(model: str) -> str:
+    """'claude-sonnet-5-5' → 'Sonnet'. 모르는 이름은 그대로 돌려줘요."""
+    low = (model or "").lower()
+    for name in ("haiku", "sonnet", "opus"):
+        if name in low:
+            return name.capitalize()
+    return model or ""
+
+
+def _waiting_note(model: str) -> str:
+    label = model_label(model)
+    if not label:
+        return "답변을 기다리는 중…"
+    if label == "Sonnet":
+        return "Sonnet으로 답변을 준비하는 중…"
+    if label in ("Haiku", "Opus"):
+        return f"{label}로 답변을 준비하는 중…"
+    return f"{label} 모델로 답변을 준비하는 중…"
+
+
+_AUTH_WORDS = ("authentication", "/login", "not logged in", "invalid api key", "oauth", "log in")
+_LIMIT_WORDS = ("usage limit", "rate limit", "credit", "quota", "limit reached")
+_MODEL_WORDS = ("not found", "not_found", "invalid", "not exist", "not available", "unavailable", "not supported", "access",
+                "issue with the selected model")
+
+
+def is_model_error(msg: str) -> bool:
+    """고른 모델을 쓸 수 없다는 오류인지 (이름이 틀렸거나 플랜에서 못 쓰는 모델). 인증, 한도 오류는 아니에요."""
+    low = (msg or "").lower()
+    if any(k in low for k in _AUTH_WORDS + _LIMIT_WORDS):
+        return False
+    if "모델 이름을 확인" in low:  # _api_http_error 가 만든 문구
+        return True
+    return "model" in low and any(k in low for k in _MODEL_WORDS)
+
+
 def system_prompt(settings: dict) -> str:
     extra = (settings.get("custom_instructions") or "").strip()
     if extra:
@@ -141,6 +247,10 @@ class Job:
         self.resp = None
         self.finished: float | None = None
         self.model = ""  # 실제로 답한 모델 이름 (알 수 있을 때)
+        self.use_model: str | None = None  # 이번 작업에 쓸 모델 (None = 설정의 고정 모델)
+        self.requested: str | None = None  # 사용자가 고른 단계 ("light" | "normal" | "deep" | "deeper" | None = 자동)
+        self.tier = ""  # 고른 단계 ("" = 단계를 고르지 않았어요: 고정 모델, 로컬 AI)
+        self.tier_reason = ""
         self.ai = ""  # 저장할 때 쓰는 "방식:모델" 이름
         self.total = 0  # 검토: 검토할 답 수
         self.done = 0  # 검토: 끝낸 수
@@ -152,6 +262,7 @@ class Job:
             "status": self.status, "text": "" if self.kind == "review" else self.text, "note": self.note,
             "error": self.error, "message_id": self.message_id, "note_id": self.note_id, "ai": self.ai,
             "total": self.total, "done": self.done, "bad": self.bad,
+            "tier": self.tier, "model": self.model or self.use_model or "", "tier_reason": self.tier_reason,
         }
 
 
@@ -161,12 +272,14 @@ _doc_jobs: dict[str, str] = {}  # 문서 id -> 진행 중인 요약 노트 작�
 _jobs_lock = threading.Lock()
 
 
-def start_job(pin_id: int) -> Job:
+def start_job(pin_id: int, requested: str | None = None) -> Job:
+    """requested: 사용자가 고른 단계. 자동이면 None, [더 깊게] 버튼이면 "deeper"."""
     with _jobs_lock:
         jid = _pin_jobs.get(pin_id)
         if jid and jid in _jobs and _jobs[jid].status == "running":
             return _jobs[jid]
         job = Job(pin_id)
+        job.requested = requested
         _jobs[job.id] = job
         _pin_jobs[pin_id] = job.id
     threading.Thread(target=_run_job, args=(job,), daemon=True).start()
@@ -233,18 +346,32 @@ def _run_job(job: Job) -> None:
         if not msgs or msgs[-1]["role"] != "user":
             raise AIError("보낼 질문이 없어요.")
         settings = config.get()
+        if routing_on(settings):
+            requested = job.requested
+            if requested is None and msgs[-1].get("kind") == "deeper":  # [더 깊게] 요청을 다시 시도할 때
+                requested = "deeper"
+            job.tier, job.tier_reason = choose_tier(msgs[-1]["content"], msgs[:-1], requested, pin)
+            job.use_model = tier_model(settings, job.tier)
+            log.info("모델 선택: tier=%s model=%s reason=%s", job.tier, job.use_model, job.tier_reason)
         job.note = "페이지를 읽는 중…"
         ctx = PinContext(pin, doc, path)
-        job.note = "답변을 기다리는 중…"
-        if settings["backend"] == "api":
-            text = run_api(job, settings, ctx, msgs)
-            job.ai = "api:" + (settings.get("api_model") or config.API_MODELS[0])
-        elif settings["backend"] == "local":
-            text = run_local(job, settings, ctx, msgs)
-            job.ai = "local:" + job.model
-        else:
-            text = run_claude_code(job, settings, ctx, pin, msgs)
-            job.ai = "claude_code:" + (job.model or (settings.get("claude_model") or "").strip())
+        job.note = _waiting_note(job.use_model or "")
+        try:
+            text = _answer(job, settings, ctx, pin, msgs)
+        except AIError as e:
+            # 고른 모델을 쓸 수 없으면 '보통' 단계로 한 번만 다시 해 봐요 (인증, 한도 오류는 그대로 보여 줘요)
+            if job.tier not in ("light", "deep") or job.cancelled or job.text or not is_model_error(str(e)):
+                raise
+            failed = job.use_model
+            job.tier, job.use_model, job.model = "normal", tier_model(settings, "normal"), ""
+            if job.use_model == failed:
+                raise
+            log.info("모델 대체: %s 를 쓸 수 없어서 tier=normal model=%s 로 다시 시도 (%s)", failed, job.use_model,
+                     str(e)[:200])
+            job.note = _waiting_note(job.use_model)
+            text = _answer(job, settings, ctx, pin, msgs)
+            if (text or "").strip():
+                text = text.strip() + f"\n\n*({failed}를 쓸 수 없어서 {job.use_model}으로 답했어요)*"
         text = (text or "").strip()
         if job.cancelled:
             if not text:
@@ -253,7 +380,9 @@ def _run_job(job: Job) -> None:
             text += "\n\n*(답변을 중간에 멈췄어요)*"
         if not text:
             raise AIError("빈 답변을 받았어요. 다시 시도해 주세요.")
-        job.message_id = db.add_message(pin["id"], "assistant", text, ai=job.ai)
+        job.message_id = db.add_message(pin["id"], "assistant", text, ai=job.ai,
+                                        model=(job.model or job.use_model or None) if job.tier else None,
+                                        tier=job.tier or None, tier_reason=job.tier_reason or None)
         job.text = text
         job.status = "done"
     except AIError as e:
@@ -277,6 +406,20 @@ def _run_job(job: Job) -> None:
         with _jobs_lock:
             if _pin_jobs.get(job.pin_id) == job.id:
                 del _pin_jobs[job.pin_id]
+
+
+def _answer(job: Job, settings: dict, ctx: PinContext, pin: dict, msgs: list[dict]) -> str:
+    """설정한 방식으로 답을 받고, 어떤 AI가 답했는지 job.ai 에 적어요."""
+    if settings["backend"] == "api":
+        text = run_api(job, settings, ctx, msgs)
+        job.ai = "api:" + job.model
+    elif settings["backend"] == "local":
+        text = run_local(job, settings, ctx, msgs)
+        job.ai = "local:" + job.model
+    else:
+        text = run_claude_code(job, settings, ctx, pin, msgs)
+        job.ai = "claude_code:" + (job.model or job.use_model or (settings.get("claude_model") or "").strip())
+    return text
 
 
 # ---------------------------------------------------------------- Claude Code
@@ -332,17 +475,19 @@ class _CCResult:
 def _friendly_cc_error(msg: str) -> str:
     msg = (msg or "").strip()
     low = msg.lower()
-    if any(k in low for k in ("authentication", "/login", "not logged in", "invalid api key", "oauth", "log in")):
+    if any(k in low for k in _AUTH_WORDS):
         return (
             "Claude Code 인증에 실패했어요. 명령 프롬프트에서 claude 를 실행해 구독 계정으로 로그인했는지, "
             f"인터넷이 연결되어 있는지 확인해 주세요.\n(원래 메시지: {msg})"
         )
-    if any(k in low for k in ("usage limit", "rate limit", "credit", "quota", "limit reached")):
+    if any(k in low for k in _LIMIT_WORDS):
         return f"사용 한도에 도달했을 수 있어요. 잠시 뒤에 다시 시도하거나 설정에서 API 키 방식으로 바꿔 보세요.\n(원래 메시지: {msg})"
     return msg or "Claude Code에서 알 수 없는 오류가 났어요."
 
 
-def _claude_cmd(exe: str, settings: dict, sp_file: Path, optional: list[str], session_args: list[str]) -> list[str]:
+def _claude_cmd(exe: str, settings: dict, sp_file: Path, optional: list[str], session_args: list[str],
+                model: str | None = None) -> list[str]:
+    """model: 이번 작업에 쓸 모델 (job.use_model). None 이면 설정의 고정 모델을 써요."""
     cmd = [
         exe, "-p",
         "--input-format", "stream-json",
@@ -351,7 +496,8 @@ def _claude_cmd(exe: str, settings: dict, sp_file: Path, optional: list[str], se
         "--tools", "",
         "--system-prompt-file", str(sp_file),
     ]
-    model = (settings.get("claude_model") or "").strip()
+    if model is None:
+        model = (settings.get("claude_model") or "").strip()
     if model:
         cmd += ["--model", model]
     return cmd + list(optional) + list(session_args)
@@ -492,7 +638,8 @@ def _call_claude(job: Job, exe: str, settings: dict, content: list, session_args
     optional = list(OPTIONAL_FLAGS)
     try:
         while True:
-            res = _invoke_claude(job, _claude_cmd(exe, settings, sp_file, optional, session_args), payload)
+            res = _invoke_claude(job, _claude_cmd(exe, settings, sp_file, optional, session_args, job.use_model),
+                                 payload)
             if res.unknown_option and res.unknown_option in optional:
                 optional.remove(res.unknown_option)
                 continue
@@ -605,8 +752,9 @@ def _api_key(settings: dict) -> str:
 
 def run_api(job: Job, settings: dict, ctx: PinContext, msgs: list[dict]) -> str:
     key = _api_key(settings)
+    job.model = job.use_model or settings.get("api_model") or config.API_MODELS[0]
     body = {
-        "model": settings.get("api_model") or config.API_MODELS[0],
+        "model": job.model,
         "max_tokens": 4096,
         "system": system_prompt(settings),
         "messages": _api_messages(ctx, msgs),
@@ -823,6 +971,8 @@ def _qa_pairs(msgs: list[dict]) -> list[list]:
     """메시지를 [질문, 답(없으면 None)] 쌍으로 묶어요."""
     pairs: list[list] = []
     for m in conversation(msgs):
+        if m.get("kind") == "deeper":  # [더 깊게] 요청은 질문이 아니에요. 그 답은 앞 질문의 답에 붙여요
+            continue
         if m["role"] == "user":
             pairs.append([m["content"], None])
         elif pairs:
@@ -917,6 +1067,10 @@ def _run_summary_job(job: Job) -> None:
         if not q_count:
             raise AIError("요약할 질문이 없어요.")
         settings = config.get()
+        if routing_on(settings):
+            job.tier, job.tier_reason = settings.get("summary_tier") or "normal", "요약 노트"
+            job.use_model = tier_model(settings, job.tier)
+            log.info("모델 선택: tier=%s model=%s reason=%s", job.tier, job.use_model, job.tier_reason)
         job.note = "요약 노트를 쓰는 중…"
         if settings["backend"] == "api":
             text = _summary_api(job, settings, text_in)
@@ -975,7 +1129,7 @@ def _summary_claude(job: Job, settings: dict, text_in: str) -> str:
 
 def _summary_api(job: Job, settings: dict, text_in: str) -> str:
     body = {
-        "model": settings.get("api_model") or config.API_MODELS[0],
+        "model": job.use_model or settings.get("api_model") or config.API_MODELS[0],
         "max_tokens": 6000,
         "system": SUMMARY_PROMPT,  # 설정의 "답변 스타일 추가 지시"는 요약에 넣지 않아요
         "messages": [{"role": "user", "content": text_in}],

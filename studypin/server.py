@@ -195,6 +195,7 @@ def _pin_out(p: dict) -> dict:
         "answer_count": p.get("answer_count") or 0,
         "unreviewed": p.get("unreviewed") or 0,
         "flag": 1 if p.get("flag") else 0,
+        "deep_sticky": 1 if p.get("deep_sticky") else 0,
         "running": bool(job), "job_id": job.id if job else None,
         "updated_at": p.get("updated_at"),
     }
@@ -205,6 +206,12 @@ def _get_pin(pin_id: str) -> dict:
     if not pin or pin.get("deleted"):
         raise ApiError(404, "핀을 찾을 수 없어요. 다른 기기에서 삭제됐을 수 있어요.")
     return pin
+
+
+def _tier(body: dict) -> str | None:
+    """화면에서 고른 단계. 'auto' 나 모르는 값이면 None (서버가 질문을 보고 골라요)."""
+    tier = body.get("tier")
+    return tier if tier in ai.TIERS else None
 
 
 def _open_in_os(path: str) -> None:
@@ -307,7 +314,8 @@ def r_state(h, body):
 def r_settings(h, body):
     changes: dict = {}
     for key in ("backend", "claude_path", "claude_model", "api_model", "local_url", "local_model", "custom_instructions",
-                "split", "fit_mode", "panel_hidden", "pins_hidden",
+                "split", "fit_mode", "panel_hidden", "pins_hidden", "model_mode", "summary_tier",
+                *config.TIER_MODEL_KEYS,
                 "sync_role", "sync_port", "sync_host", "device_name"):
         if key in body:
             changes[key] = body[key]
@@ -465,7 +473,7 @@ def r_create_pin(h, body):
     title = re.sub(r"\s+", " ", question)[:80]
     pin = db.create_pin(doc_id, page, x, y, title)
     msg_id = db.add_message(pin["id"], "user", question)
-    job = ai.start_job(pin["id"])
+    job = ai.start_job(pin["id"], _tier(body))
     pin = dict(pin, msg_count=1, last_role="user")
     return {"pin": _pin_out(pin), "message": {"id": msg_id, "role": "user", "content": question},
             "job_id": job.id}
@@ -478,7 +486,7 @@ def r_pin(h, body, pin_id):
     job = ai.running_job(pin["id"])
     reviewed = {m.get("review_of") for m in msgs if m.get("kind") == "review"}
     pin_info = dict(pin, msg_count=len(msgs), last_role=msgs[-1]["role"] if msgs else None,
-                    q_count=sum(1 for m in msgs if m["role"] == "user"),
+                    q_count=sum(1 for m in msgs if m["role"] == "user" and m.get("kind") != "deeper"),
                     answer_count=sum(1 for m in msgs if m["role"] == "assistant" and not m.get("kind")),
                     unreviewed=sum(1 for m in msgs if m["role"] == "assistant" and not m.get("kind")
                                    and (m.get("ai") or "").startswith("local:") and m.get("uid") not in reviewed))
@@ -486,7 +494,8 @@ def r_pin(h, body, pin_id):
         "pin": _pin_out(pin_info),
         "messages": [{"id": m["id"], "uid": m.get("uid"), "role": m["role"], "content": m["content"],
                       "created_at": m["created_at"], "ai": m.get("ai"), "kind": m.get("kind"),
-                      "verdict": m.get("verdict"), "review_of": m.get("review_of")}
+                      "verdict": m.get("verdict"), "review_of": m.get("review_of"),
+                      "model": m.get("model"), "tier": m.get("tier"), "tier_reason": m.get("tier_reason")}
                      for m in msgs],
         "job": job.snapshot() if job else None,
     }
@@ -503,8 +512,30 @@ def r_ask(h, body, pin_id):
     msg_id = db.add_message(pin["id"], "user", question)
     if pin["status"] == "resolved":
         db.set_pin_status(pin["id"], "open")
-    job = ai.start_job(pin["id"])
+    job = ai.start_job(pin["id"], _tier(body))
     return {"message": {"id": msg_id, "role": "user", "content": question}, "job_id": job.id}
+
+
+@route("POST", r"/api/pins/(\d+)/deeper")
+def r_deeper(h, body, pin_id):
+    """[더 깊게 다시 답하기]: 마지막 답을 '깊게' 단계 모델로 다시 받아요. 이 핀은 해결할 때까지 계속 깊게 답해요."""
+    pin = _get_pin(pin_id)
+    if not ai.routing_on(config.get()):
+        raise ApiError(400, "설정의 모델 선택이 '자동'일 때만 쓸 수 있어요.")
+    if ai.running_job(pin["id"]):
+        raise ApiError(409, "아직 답변을 쓰는 중이에요. 끝난 뒤에 다시 눌러 주세요.")
+    msgs = [m for m in db.list_messages(pin["id"]) if m.get("kind") != "review"]
+    if not msgs or msgs[-1]["role"] != "assistant":
+        raise ApiError(400, "먼저 답을 받은 뒤에 눌러 주세요.")
+    if msgs[-1].get("tier") == "deep":
+        raise ApiError(400, "이미 깊게 답한 질문이에요.")
+    msg_id = db.add_message(pin["id"], "user", ai.DEEPER_TEXT, kind="deeper")
+    if pin["status"] == "resolved":
+        db.set_pin_status(pin["id"], "open")
+    db.set_deep_sticky(pin["id"], 1)
+    job = ai.start_job(pin["id"], "deeper")
+    return {"message": {"id": msg_id, "role": "user", "content": ai.DEEPER_TEXT, "kind": "deeper"},
+            "job_id": job.id}
 
 
 @route("POST", r"/api/pins/(\d+)/retry")
@@ -631,6 +662,15 @@ def r_job(h, body, job_id):
 @route("POST", r"/api/jobs/([0-9a-f]+)/cancel")
 def r_cancel(h, body, job_id):
     return {"ok": ai.cancel_job(job_id)}
+
+
+@route("GET", "/api/usage")
+def r_usage(h, body):
+    """이번 달에 받은 답변 수 (단계별)."""
+    now = time.localtime()
+    start = time.mktime((now.tm_year, now.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+    counts = db.tier_usage(start)
+    return {"month": now.tm_mon, "tiers": {t: counts.get(t, 0) for t in ai.TIERS}}
 
 
 @route("POST", "/api/test_ai")

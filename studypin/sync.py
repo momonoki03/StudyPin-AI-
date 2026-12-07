@@ -52,8 +52,9 @@ FILE_RETRY = 1800  # 받거나 보내지 못한 교안은 30분 뒤에 다시 �
 # 보내는 칸 (정수 id, path, session_* 은 보내지 않아요)
 _COLUMNS = {
     "documents": "id, title, page_count, last_page, max_page, opened_at, progress_updated_at",
-    "pins": "uid, doc_id, page, x, y, status, title, deleted, created_at, updated_at, origin, flag",
-    "messages": "uid, pin_uid, role, content, created_at, origin, ai, kind, verdict, review_of",
+    "pins": "uid, doc_id, page, x, y, status, title, deleted, created_at, updated_at, origin, flag, deep_sticky",
+    "messages": "uid, pin_uid, role, content, created_at, origin, ai, kind, verdict, review_of, model, tier, "
+                "tier_reason",
     "notes": "uid, doc_id, content, pin_count, q_count, deleted, created_at, updated_at, origin",
 }
 _TABLES = tuple(_COLUMNS)
@@ -282,33 +283,40 @@ def _apply_pin(p: dict, deleted_ids: list) -> bool:
     # 0.3.1 이하 기기는 flag를 보내지 않아요. 그때는 이 기기의 값을 그대로 둬요.
     has_flag = "flag" in p
     flag = 1 if p.get("flag") else 0
+    # 0.3.x 기기는 deep_sticky 를 보내지 않아요. 그때도 이 기기의 값을 그대로 둬요.
+    has_sticky = "deep_sticky" in p
+    sticky = 1 if p.get("deep_sticky") else 0
     local = db.get_pin_by_uid(uid)
     if local is None:
         doc_id = _doc(p.get("doc_id"))
         n = db.one("SELECT COALESCE(MAX(num), 0) + 1 AS n FROM pins WHERE doc_id=?", (doc_id,))["n"]
         db.execute(
             "INSERT INTO pins(doc_id, num, page, x, y, status, title, created_at, updated_at, uid, rev, deleted, "
-            "origin, flag) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "origin, flag, deep_sticky) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (doc_id, n, max(0, _int(p.get("page"))), min(1.0, max(0.0, _num(p.get("x")))),
              min(1.0, max(0.0, _num(p.get("y")))), status, title, _num(p.get("created_at"), updated), updated,
-             uid, db.next_rev(), deleted, origin, flag),
+             uid, db.next_rev(), deleted, origin, flag, sticky),
         )
         return True
     # 상태, 제목, 빨간 핀 표시는 더 나중에 바뀐 쪽을 따라요 (LWW). 삭제는 한 번 되면 되돌리지 않아요.
     new = {
         "status": local["status"], "title": local["title"], "updated_at": local["updated_at"],
         "origin": local["origin"], "deleted": max(local["deleted"] or 0, deleted), "flag": local["flag"] or 0,
+        "deep_sticky": local["deep_sticky"] or 0,
     }
     if (updated, origin) > (local["updated_at"] or 0, local["origin"] or ""):
         new.update(status=status, title=title, updated_at=updated, origin=origin)
         if has_flag:
             new["flag"] = flag
-    if all(new[k] == (local[k] or 0 if k == "flag" else local[k]) for k in new):
+        if has_sticky:
+            new["deep_sticky"] = sticky
+    if all(new[k] == ((local[k] or 0) if k in ("flag", "deep_sticky") else local[k]) for k in new):
         return False
     db.execute(
-        "UPDATE pins SET status=?, title=?, updated_at=?, origin=?, deleted=?, flag=?, rev=? WHERE id=?",
-        (new["status"], new["title"], new["updated_at"], new["origin"], new["deleted"], new["flag"], db.next_rev(),
-         local["id"]),
+        "UPDATE pins SET status=?, title=?, updated_at=?, origin=?, deleted=?, flag=?, deep_sticky=?, rev=? "
+        "WHERE id=?",
+        (new["status"], new["title"], new["updated_at"], new["origin"], new["deleted"], new["flag"],
+         new["deep_sticky"], db.next_rev(), local["id"]),
     )
     if new["deleted"] and not local["deleted"]:
         db.clear_session(local["id"])
@@ -329,14 +337,20 @@ def _apply_message(m: dict, touched_pins: set) -> str:
     kind = "review" if m.get("kind") == "review" and role == "assistant" else None
     verdict = m.get("verdict") if kind and m.get("verdict") in ("ok", "bad") else None
     review_of = m.get("review_of") if kind and isinstance(m.get("review_of"), str) and _UID.match(m["review_of"]) else None
+    if m.get("kind") == "deeper" and role == "user":  # [더 깊게] 요청
+        kind = "deeper"
     ai_name = _str(m.get("ai"), 200) if m.get("ai") else None
+    # 0.3.x 기기가 보낸 메시지에는 아래 세 칸이 없어요. 없으면 비워 둬요.
+    model = _str(m.get("model"), 200) if m.get("model") else None
+    tier = m.get("tier") if m.get("tier") in config.TIERS else None
+    tier_reason = _str(m.get("tier_reason"), 100) if tier and m.get("tier_reason") else None
     db.execute(
-        "INSERT INTO messages(pin_id, role, content, created_at, uid, pin_uid, rev, origin, ai, kind, verdict, review_of) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        "INSERT INTO messages(pin_id, role, content, created_at, uid, pin_uid, rev, origin, ai, kind, verdict, "
+        "review_of, model, tier, tier_reason) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         (pin["id"], role, _str(m.get("content")), _num(m.get("created_at"), time.time()), uid, pin_uid,
-         db.next_rev(), _str(m.get("origin"), 64), ai_name, kind, verdict, review_of),
+         db.next_rev(), _str(m.get("origin"), 64), ai_name, kind, verdict, review_of, model, tier, tier_reason),
     )
-    if kind:  # 검토 결과가 들어오면 Claude Code 대화를 새로 시작해요 (고친 내용을 반영하도록)
+    if kind == "review":  # 검토 결과가 들어오면 Claude Code 대화를 새로 시작해요 (고친 내용을 반영하도록)
         db.clear_session(pin["id"])
     touched_pins.add(pin["id"])
     return "added"
