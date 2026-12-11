@@ -29,6 +29,30 @@
 - **핀별 대화:** 대화는 핀마다 따로 저장돼요. 이어서 질문하거나, 해결 표시를 하거나, 핀을 지울 수 있어요.
 - **모델 자동 선택:** 질문 수준에 따라 가벼운 모델과 깊은 모델을 알아서 골라 사용량을 아껴요. 직접 고르거나, 답이 부족하면 **[더 깊게 다시 답하기]** 를 누를 수도 있어요.
 
+## 한 줄로 설치하기
+
+명령 한 줄을 붙여넣으면 내려받기, 패키지 설치, 바로가기 만들기, 실행까지 한 번에 끝나요.
+
+**Windows** (시작 메뉴에서 PowerShell을 열고)
+
+```powershell
+irm https://raw.githubusercontent.com/momonoki03/StudyPin-AI-/main/install.ps1 | iex
+```
+
+**macOS** (응용 프로그램 › 유틸리티 › 터미널을 열고)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/momonoki03/StudyPin-AI-/main/install.sh | bash
+```
+
+- 사용자 폴더의 `StudyPin` 폴더에 설치돼요. 다른 곳에 두려면 앞에 경로를 지정해요: Windows는 `$env:STUDYPIN_DIR="D:\StudyPin";`, 맥은 `STUDYPIN_DIR=~/공부/StudyPin`.
+- **Windows:** git이나 Python 3.10 이상이 없으면 winget으로 자동 설치해요. 바탕화면과 시작 메뉴에 **StudyPin** 아이콘이 생겨요.
+- **macOS:** Python 3.10 이상이 없으면 설치 방법을 알려 주고 멈춰요(아래 1번 참고). 응용 프로그램 폴더에 **StudyPin** 앱이 생겨서 Launchpad나 Spotlight로 켤 수 있어요.
+- 한 번 더 실행하면 새 버전을 받아요. 핀, 대화, 설정은 그대로예요.
+- Claude 구독으로 답을 받으려면 아래 1-2번의 Claude Code 설치와 로그인은 따로 한 번 해야 해요. 설치가 끝날 때 Claude Code가 없으면 안내가 나와요.
+
+직접 하나씩 설치하고 싶으면 아래 1~2번을 따라 하세요.
+
 ## 1. 처음 한 번만 준비하기
 
 ### Windows
@@ -238,6 +262,8 @@ Claude Code는 도구 없이 실행되기 때문에 내 컴퓨터의 파일을 �
 
 ```
 StudyPin/
+├─ install.ps1            Windows 한 줄 설치
+├─ install.sh             macOS / Linux 한 줄 설치
 ├─ run_windows.bat        실행 (처음엔 설치까지)
 ├─ run_windows_debug.bat  오류 확인용 실행
 ├─ run_mac_linux.sh       macOS / Linux 실행
