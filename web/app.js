@@ -30,6 +30,8 @@ const ICONS = {
   note: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
   close: '<path d="M18 6L6 18M6 6l12 12"/>',
   pinOn: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
+  memo: '<path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/><path d="M14.5 6.5l3 3"/>',
+  memoOff: '<path d="M4 20l1-4 5.2-5.2M13 8l3.5-3.5a2.1 2.1 0 0 1 3 3L16 11M13.2 13.8L8 19l-4 1"/><path d="M3 3l18 18"/>',
   pinOff: '<path d="M8.2 4.6A6.5 6.5 0 0 1 18.5 10c0 1.9-.8 3.8-1.8 5.4M14.6 18.4C13.2 20 12 21 12 21s-6.5-5.6-6.5-11c0-.9.2-1.8.5-2.6"/><path d="M3 3l18 18"/>',
 };
 
@@ -77,6 +79,8 @@ const S = {
   split: 0.8,
   panelHidden: false,
   pinsHidden: false, // 페이지 위의 핀 숨기기 (고른 핀만 보여요)
+  pinMode: 'question', // 페이지를 클릭하면 찍는 핀: 'question' | 'memo'
+  memoEd: null, // 열려 있는 메모 편집 창 {docId, page, x, y, id, text, saved, …}
   draft: null,
   pageSrc: '',
   cmpTier: 'auto', // 핀 질문 창에서 고른 단계 (보내고 나면 다시 자동)
@@ -283,12 +287,77 @@ function isSendKey(e) {
   return e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229;
 }
 
+// ---- 수학 기호 변환: 낱말을 적고 Tab (사전과 convertSymbolAt 은 symbols.js 에 있어요)
+let symbolMap = buildSymbolMap('');
+
+function attachSymbolConvert(ta) {
+  let composing = false; // 한글 조합 중인지
+  let waiting = 0; // 조합이 끝나면 변환할 예약 (setTimeout id)
+  let swallowUntil = 0; // 조합 중에 누른 Tab이 한 번 더 들어오면 이 시각까지는 무시해요
+  let last = null; // 방금 바꾼 것 (바로 Backspace를 누르면 되돌려요)
+
+  // 글을 바꿔요. execCommand 는 실행 취소(Ctrl+Z) 기록을 남기고 input 이벤트도 알아서 내요
+  const replace = (from, to, text) => {
+    ta.setSelectionRange(from, to);
+    if (document.execCommand('insertText', false, text)) return;
+    ta.setRangeText(text, from, to, 'end');
+    ta.dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const convert = () => {
+    if (ta.selectionStart !== ta.selectionEnd) return false;
+    const r = convertSymbolAt(ta.value, ta.selectionStart, symbolMap);
+    if (!r) return false;
+    const word = ta.value.slice(r.from, r.to);
+    replace(r.from, r.to, r.symbol);
+    last = { from: r.from, to: r.from + r.symbol.length, word, value: ta.value };
+    return true;
+  };
+
+  ta.addEventListener('compositionstart', () => { composing = true; });
+  ta.addEventListener('compositionend', () => {
+    composing = false;
+    if (!waiting) return;
+    clearTimeout(waiting);
+    waiting = setTimeout(() => {
+      waiting = 0;
+      if (convert()) swallowUntil = performance.now() + 150;
+    }, 0);
+  });
+  ta.addEventListener('keydown', (e) => {
+    const undo = last;
+    // 조합 중에는 key 가 'Process' 로 오기도 해서 code 도 봐요
+    const isTab = (e.key === 'Tab' || e.code === 'Tab') && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey;
+    if (isTab && performance.now() < swallowUntil) { e.preventDefault(); return; }
+    last = null;
+    if (isTab) {
+      if (composing) {
+        // 조합이 끝난 뒤에 바꿔요. 맥(WebKit)은 조합을 먼저 끝내고 Tab을 보내서 여기로 오지 않고 바로 아래로 가요
+        e.preventDefault();
+        clearTimeout(waiting);
+        waiting = setTimeout(() => { waiting = 0; }, 500);
+        return;
+      }
+      clearTimeout(waiting);
+      waiting = 0;
+      if (convert()) e.preventDefault(); // 못 찾으면 막지 않아요 (다음 칸으로 이동)
+      return;
+    }
+    if (e.key === 'Backspace' && undo && !e.isComposing && ta.value === undo.value
+        && ta.selectionStart === undo.to && ta.selectionEnd === undo.to) {
+      e.preventDefault();
+      replace(undo.from, undo.to, undo.word);
+    }
+  });
+}
+
 function applySettings(s) {
   S.settings = s;
   S.fit = s.fit_mode || 'page';
   S.split = s.split || 0.8;
   S.panelHidden = !!s.panel_hidden;
   S.pinsHidden = !!s.pins_hidden;
+  S.pinMode = s.pin_mode === 'memo' ? 'memo' : 'question';
+  symbolMap = buildSymbolMap(s.symbol_map);
 }
 
 function saveSettingsQuiet(changes) {
@@ -335,6 +404,7 @@ async function setupGo() {
 async function showLibrary() {
   flushProgress();
   closeComposer();
+  closeMemoEditor();
   S.doc = null;
   S.selected = null;
   S.thread = null;
@@ -790,9 +860,10 @@ function applyReaderPrefs() {
   stage.classList.toggle('fit-page', S.fit === 'page');
   stage.classList.toggle('fit-width', S.fit === 'width');
   const pinBtn = $('#rd-pins');
-  pinBtn.innerHTML = icon(S.pinsHidden ? 'pinOff' : 'pinOn');
+  const memoMode = S.pinMode === 'memo';
+  pinBtn.innerHTML = icon(memoMode ? (S.pinsHidden ? 'memoOff' : 'memo') : (S.pinsHidden ? 'pinOff' : 'pinOn'));
   pinBtn.classList.toggle('on', S.pinsHidden);
-  pinBtn.title = S.pinsHidden ? '핀이 숨겨져 있어요 (클릭하거나 P를 누르면 다시 보여요)' : '페이지의 핀 숨기기 (P)';
+  pinBtn.title = `핀: ${memoMode ? '메모' : '질문'} 모드${S.pinsHidden ? ', 숨김' : ''} (M으로 바꾸기, P로 ${S.pinsHidden ? '보이기' : '숨기기'})`;
   const fitBtn = $('#rd-fit');
   fitBtn.innerHTML = icon(S.fit === 'page' ? 'fitPage' : 'fitWidth');
   fitBtn.title = S.fit === 'page' ? '지금: 쪽 맞춤 (클릭하면 폭 맞춤)' : '지금: 폭 맞춤 (클릭하면 쪽 맞춤)';
@@ -817,6 +888,7 @@ function flushProgress() {
 function showPage(dir) {
   if (!S.doc) return;
   closeComposer();
+  closeMemoEditor();
   const n = S.doc.pages.length;
   $('#rd-page-input').value = S.page + 1;
   $('#rd-progress-bar').style.width = ((S.page + 1) / n * 100) + '%';
@@ -906,7 +978,15 @@ function renderPins() {
   const layer = $('#pin-layer');
   if (!S.doc) { layer.innerHTML = ''; return; }
   // 핀을 숨겨도 지금 고른 핀은 보여요 (어디에 대한 대화인지 알 수 있게)
-  let html = S.pins.filter((p) => p.page === S.page && (!S.pinsHidden || p.id === S.selected)).map((p) => {
+  const ed = S.memoEd;
+  const shown = (p) => !S.pinsHidden || p.id === S.selected || (ed && p.id === ed.id);
+  let html = S.pins.filter((p) => p.page === S.page && shown(p)).map((p) => {
+    if (p.kind === 'memo') {
+      const memo = p.memo || '빈 메모';
+      return `<button class="pin memo${ed && p.id === ed.id ? ' selected' : ''}" data-pin="${p.id}"
+        style="left:${p.x * 100}%;top:${p.y * 100}%" title="${esc(memo.length > 80 ? memo.slice(0, 80) + '…' : memo)}"
+        >${icon('memo')}<i class="pin-num">${p.num}</i></button>`;
+    }
     const cls = ['pin'];
     if (p.status === 'resolved') cls.push('resolved');
     if (p.flag) cls.push('flagged');
@@ -918,6 +998,9 @@ function renderPins() {
   }).join('');
   if (S.draft && S.draft.page === S.page) {
     html += `<div class="pin draft" style="left:${S.draft.x * 100}%;top:${S.draft.y * 100}%"></div>`;
+  }
+  if (ed && !ed.id && ed.page === S.page) {
+    html += `<div class="pin memo draft" style="left:${ed.x * 100}%;top:${ed.y * 100}%">${icon('memo')}</div>`;
   }
   layer.innerHTML = html;
 }
@@ -947,13 +1030,8 @@ function setCrop(el, page, x, y) {
 }
 
 // ------------------------------------------------------------------ 핀 질문 창
-function openComposer(x, y, cx, cy) {
-  S.draft = { page: S.page, x, y };
-  renderPins();
-  const c = $('#composer');
-  c.classList.remove('hidden');
-  paintTierChips($('#cmp-tiers'), S.cmpTier, (t) => { S.cmpTier = t; $('#cmp-text').focus(); });
-  $('#cmp-page').textContent = S.page + 1;
+// 창(c)을 클릭한 곳(cx, cy) 옆에, 화면 밖으로 나가지 않게 놓아요
+function placeCard(c, cx, cy) {
   const stageRect = $('#stage').getBoundingClientRect();
   const w = c.offsetWidth || 350;
   const h = c.offsetHeight || 300;
@@ -965,6 +1043,17 @@ function openComposer(x, y, cx, cy) {
   top = Math.max(stageRect.top + 8, top);
   c.style.left = left + 'px';
   c.style.top = top + 'px';
+}
+
+function openComposer(x, y, cx, cy) {
+  closeMemoEditor();
+  S.draft = { page: S.page, x, y };
+  renderPins();
+  const c = $('#composer');
+  c.classList.remove('hidden');
+  paintTierChips($('#cmp-tiers'), S.cmpTier, (t) => { S.cmpTier = t; $('#cmp-text').focus(); });
+  $('#cmp-page').textContent = S.page + 1;
+  placeCard(c, cx, cy);
   setCrop($('#cmp-crop'), S.page, x, y);
   const ta = $('#cmp-text');
   autoGrow(ta, 200);
@@ -1013,6 +1102,180 @@ async function sendComposer() {
   }
 }
 
+// ------------------------------------------------------------------ 메모 핀
+// 편집 창을 열 때마다 새 객체(m)를 만들어요. 창을 닫은 뒤에도 남은 저장은 그 객체로 끝까지 해요.
+function openMemoEditor(x, y, cx, cy, pin = null) {
+  closeComposer();
+  closeMemoEditor();
+  const text = pin ? pin.memo || '' : '';
+  S.memoEd = { docId: S.doc.id, page: S.page, x, y, id: pin ? pin.id : null, text, saved: text,
+    timer: null, work: null, gone: false };
+  const ta = $('#memo-text');
+  ta.value = text;
+  $('#memo-page').textContent = `${S.page + 1}쪽 메모`;
+  $('#memo-delete').classList.toggle('hidden', !pin);
+  memoStatus(S.memoEd, pin ? '저장됨' : '');
+  const c = $('#memo-editor');
+  c.classList.remove('hidden');
+  autoGrow(ta, 320);
+  placeCard(c, cx, cy);
+  renderPins();
+  ta.focus();
+  ta.setSelectionRange(text.length, text.length);
+}
+
+function openMemoPin(pin) {
+  closeMemoEditor();
+  if (pin.page !== S.page) {
+    const dir = pin.page > S.page ? 1 : -1;
+    S.page = pin.page;
+    showPage(dir);
+  }
+  const wrap = $('#page-wrap');
+  const stage = $('#stage');
+  if (S.fit === 'width') { // 핀이 스크롤 밖에 있으면 보이게 해요
+    const y = wrap.getBoundingClientRect().top + pin.y * wrap.offsetHeight - stage.getBoundingClientRect().top;
+    if (y < 20 || y > stage.clientHeight - 20) stage.scrollTop += y - stage.clientHeight / 2;
+  }
+  const rect = wrap.getBoundingClientRect();
+  const fresh = S.pins.find((p) => p.id === pin.id) || pin;
+  openMemoEditor(pin.x, pin.y, rect.left + pin.x * rect.width, rect.top + pin.y * rect.height, fresh);
+}
+
+function memoStatus(m, text, bad = false) {
+  if (S.memoEd !== m) return;
+  const el = $('#memo-status');
+  el.textContent = text;
+  el.classList.toggle('bad', bad);
+}
+
+function onMemoInput() {
+  const m = S.memoEd;
+  if (!m) return;
+  const ta = $('#memo-text');
+  autoGrow(ta, 320);
+  m.text = ta.value;
+  clearTimeout(m.timer);
+  m.timer = setTimeout(() => saveMemo(m), 800);
+}
+
+const memoDirty = (m) => !m.gone && m.text !== m.saved && !!(m.id || m.text.trim());
+
+// 바뀐 내용을 저장해요. 저장하는 동안 더 바뀌면 끝난 뒤에 마지막 내용만 한 번 더 보내요
+function saveMemo(m) {
+  clearTimeout(m.timer);
+  if (!m.work && memoDirty(m)) m.work = runMemoSave(m).finally(() => { m.work = null; });
+  return m.work || Promise.resolve();
+}
+
+async function runMemoSave(m) {
+  while (memoDirty(m)) {
+    const text = m.text;
+    memoStatus(m, '저장 중…');
+    try {
+      const r = m.id
+        ? await post(`/api/pins/${m.id}/memo`, { memo: text })
+        : await post('/api/memos', { doc_id: m.docId, page: m.page, x: m.x, y: m.y, memo: text });
+      m.id = r.pin.id;
+      m.saved = text;
+      memoStatus(m, '저장됨');
+      if (S.memoEd === m) $('#memo-delete').classList.remove('hidden');
+      if (!m.gone && S.doc && S.doc.id === m.docId) {
+        if (S.pins.some((p) => p.id === m.id)) replacePin(r.pin); else S.pins.push(r.pin);
+        renderPins();
+        if (!S.selected && !S.noteMode) renderPanel();
+      }
+    } catch (e) {
+      if (e.status === 404 && m.id && text.trim()) { m.id = null; continue; } // 다른 기기에서 지운 핀이면 새 핀으로 남겨요
+      memoStatus(m, '저장 실패', true);
+      if (S.memoEd !== m) toast(`메모를 저장하지 못했어요. ${e.message}`, true, 15000, { label: '다시 저장', onClick: () => saveMemo(m) });
+      return;
+    }
+  }
+}
+
+// 창을 닫고, 아직 저장하지 않은 내용은 바로 저장해요
+function closeMemoEditor() {
+  const m = S.memoEd;
+  if (!m) return Promise.resolve();
+  const ta = $('#memo-text');
+  ta.blur(); // 조합 중인 한글을 확정해요
+  m.text = ta.value;
+  S.memoEd = null;
+  $('#memo-editor').classList.add('hidden');
+  renderPins();
+  return saveMemo(m);
+}
+
+async function deleteMemo() {
+  const m = S.memoEd;
+  if (!m || !m.id) return;
+  const ok = await confirmDialog('이 메모 핀을 지울까요? 되돌릴 수 없어요.', '삭제', true);
+  if (!ok) return;
+  clearTimeout(m.timer);
+  m.gone = true; // 더 저장하지 않아요
+  if (m.work) await m.work;
+  try {
+    await post(`/api/pins/${m.id}/delete`);
+  } catch (e) {
+    if (e.status !== 404) {
+      m.gone = false;
+      toast(e.message, true);
+      return;
+    }
+  }
+  S.pins = S.pins.filter((p) => p.id !== m.id);
+  if (S.memoEd === m) closeMemoEditor();
+  renderPins();
+  if (!S.selected && !S.noteMode) renderPanel();
+}
+
+// 다른 기기에서 바뀐 메모를 열린 창에 반영해요. 쓰는 중이면 건드리지 않아요
+async function refreshMemoEditor() {
+  const m = S.memoEd;
+  if (!m || !m.id) return;
+  try {
+    const { pin } = await api('/api/pins/' + m.id);
+    if (S.memoEd !== m || m.work || m.text !== m.saved || pin.memo === m.saved.trim()) return;
+    m.text = m.saved = $('#memo-text').value = pin.memo;
+    autoGrow($('#memo-text'), 320);
+  } catch (e) {
+    // 쓰던 내용이 있으면 그대로 둬요 (저장할 때 새 핀으로 남아요)
+    if (e.status !== 404 || S.memoEd !== m || m.text !== m.saved) return;
+    m.gone = true;
+    closeMemoEditor();
+    toast('다른 기기에서 삭제된 핀이에요.');
+  }
+}
+
+function setPinMode(mode) {
+  S.pinMode = mode;
+  applyReaderPrefs();
+  saveSettingsQuiet({ pin_mode: mode });
+  toast(mode === 'memo' ? '메모 핀 모드: 페이지를 클릭하면 메모를 적어요' : '질문 핀 모드: 페이지를 클릭하면 AI에게 질문해요', false, 1800);
+}
+
+function openPinMenu() {
+  if ($('#pop-menu')) { closeMenu(); return; }
+  const r = $('#rd-pins').getBoundingClientRect();
+  const m = document.createElement('div');
+  m.id = 'pop-menu';
+  m.className = 'pop-menu pin-menu';
+  m.setAttribute('role', 'menu');
+  const mode = (v, label, sub) => `<button data-mode="${v}" role="menuitemradio" aria-checked="${S.pinMode === v}">
+    <span class="pm-dot">${S.pinMode === v ? '●' : '○'}</span><span>${label}</span><span class="pm-sub">${sub}</span></button>`;
+  m.innerHTML = `${mode('question', '질문 핀', '클릭하면 AI에게 질문')}${mode('memo', '메모 핀', '클릭하면 메모 작성')}
+    <hr><button data-a="hide" role="menuitem">${icon(S.pinsHidden ? 'pinOn' : 'pinOff')}<span>${S.pinsHidden ? '핀 보이기' : '핀 숨기기'}</span>
+    <span class="pm-sub">P</span></button>`;
+  document.body.appendChild(m);
+  m.style.top = (r.bottom + 4) + 'px';
+  m.style.left = Math.max(8, r.right - m.offsetWidth) + 'px';
+  m.querySelectorAll('[data-mode]').forEach((b) => {
+    b.onclick = () => { closeMenu(); if (b.dataset.mode !== S.pinMode) setPinMode(b.dataset.mode); };
+  });
+  m.querySelector('[data-a=hide]').onclick = () => { closeMenu(); togglePins(); };
+}
+
 // ------------------------------------------------------------------ 오른쪽 대화창
 function renderPanel() {
   if (S.view !== 'reader') return;
@@ -1023,6 +1286,10 @@ function renderPanel() {
 }
 
 function pinMeta(p) {
+  if (p.kind === 'memo') {
+    const lines = p.memo ? p.memo.split('\n').length : 0;
+    return `메모 · ${lines ? lines + '줄' : '비어 있음'} · ${timeAgo(p.updated_at)} 고침`;
+  }
   if (isRunning(p.id)) return '<span class="live">답변 작성 중…</span>';
   const parts = [];
   if (S.errors[p.id]) parts.push('<span class="warn">답변 실패</span>');
@@ -1036,7 +1303,8 @@ function pinMeta(p) {
 
 function renderPinList(panel) {
   const all = S.pins;
-  const pins = S.onlyOpen ? all.filter((p) => p.status !== 'resolved') : all;
+  const memos = all.filter((p) => p.kind === 'memo').length;
+  const pins = S.onlyOpen ? all.filter((p) => p.kind === 'memo' || p.status !== 'resolved') : all;
   let body;
   if (!all.length) {
     body = `<div class="panel-empty"><span class="pin-demo"></span>
@@ -1057,12 +1325,13 @@ function renderPinList(panel) {
       body += `<div class="pin-group" data-page="${page}"><div class="pin-group-title ${cur ? 'current' : ''}">
         ${page + 1}쪽${cur ? ' · 지금 보는 페이지' : ''}</div>` +
         list.map((p) => `<button class="pin-item ${p.status === 'resolved' ? 'resolved' : ''} ${p.flag ? 'flagged' : ''}" data-pin="${p.id}">
-          <span class="pin-badge">${p.num}</span>
+          <span class="pin-badge${p.kind === 'memo' ? ' memo' : ''}">${p.kind === 'memo' ? icon('memo') : p.num}</span>
           <span class="pin-item-main"><span class="pin-item-title">${esc(p.title)}</span>
           <span class="pin-item-meta">${pinMeta(p)}</span></span></button>`).join('') + '</div>';
     });
   }
-  panel.innerHTML = `<div class="panel-head"><div class="panel-title">질문 핀<span class="count">${all.length}</span></div>
+  panel.innerHTML = `<div class="panel-head"><div class="panel-title">핀<span class="count">${all.length}</span>
+      ${all.length ? `<span class="pin-counts">질문 ${all.length - memos} · 메모 ${memos}</span>` : ''}</div>
     <span class="spacer"></span>
     ${all.length ? `<label class="filter"><input type="checkbox" id="flt-open" ${S.onlyOpen ? 'checked' : ''}>미해결만</label>` : ''}
     </div>${reviewBarHtml()}<div class="panel-body"><div class="pin-list">${body}</div></div>${noteFootHtml()}`;
@@ -1086,7 +1355,9 @@ function renderPinList(panel) {
 async function selectPin(id) {
   const pin = S.pins.find((p) => p.id === id);
   if (!pin) return;
+  if (pin.kind === 'memo') { openMemoPin(pin); return; } // 대화창 대신 그 자리에서 메모장을 열어요
   closeComposer();
+  closeMemoEditor();
   S.noteMode = false;
   S.selected = id;
   S.thread = { pin, messages: null };
@@ -1167,7 +1438,7 @@ function renderNote(panel) {
   if (v && !ready) {
     body = '<div class="live-note"><span class="dots"><i></i><i></i><i></i></span> 불러오는 중…</div>';
   } else if (ready) {
-    body = `<div class="note-meta">${fmtDate(v.created_at)} · 핀 ${v.pin_count}개 · 질문 ${v.q_count}개 기준</div>
+    body = `<div class="note-meta">${fmtDate(v.created_at)} · 핀 ${v.pin_count}개 · 질문 ${v.q_count}개${v.memo_count ? ` · 메모 ${v.memo_count}개` : ''} 기준</div>
       <div class="md note-md">${noteHtml(v.content)}</div>`;
   } else if (jobId) {
     body = noteLiveHtml(S.jobs[jobId]);
@@ -1463,6 +1734,7 @@ function renderThread(panel) {
   $('#th-delete').onclick = deletePin;
   $('#th-crop').onclick = () => { if (S.page !== p.page) goTo(p.page); };
   const ta = $('#th-text');
+  attachSymbolConvert(ta);
   ta.addEventListener('input', () => { autoGrow(ta); updateSendButton(); });
   ta.addEventListener('keydown', (e) => {
     if (isSendKey(e)) {
@@ -1893,7 +2165,7 @@ function bindReader() {
   $('#edge-prev').onclick = prevPage;
   $('#edge-next').onclick = nextPage;
   $('#rd-fit').onclick = toggleFit;
-  $('#rd-pins').onclick = togglePins;
+  $('#rd-pins').onclick = openPinMenu;
   $('#rd-full').onclick = toggleFullscreen;
   $('#rd-panel').onclick = () => setPanelHidden(!S.panelHidden);
   $('#rd-settings').onclick = openSettings;
@@ -1915,7 +2187,7 @@ function bindReader() {
   let down = null;
   stage.addEventListener('pointerdown', (e) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    down = { x: e.clientX, y: e.clientY, t: performance.now(), type: e.pointerType, target: e.target };
+    down = { x: e.clientX, y: e.clientY, t: performance.now(), type: e.pointerType, target: e.target, memoOpen: !!S.memoEd };
   });
   window.addEventListener('pointerup', (e) => {
     const d = down;
@@ -1932,12 +2204,14 @@ function bindReader() {
     if (t.closest('.edge-nav')) return;
     const pinEl = t.closest('.pin[data-pin]');
     if (pinEl) { selectPin(+pinEl.dataset.pin); return; }
-    if (!t.closest('#page-wrap')) { closeComposer(); return; }
+    if (!t.closest('#page-wrap')) { closeComposer(); closeMemoEditor(); return; }
+    if (d.memoOpen) { closeMemoEditor(); return; } // 메모장 밖을 클릭하면 닫기만 해요
     const rect = $('#page-wrap').getBoundingClientRect();
     const x = (e.clientX - rect.left) / rect.width;
     const y = (e.clientY - rect.top) / rect.height;
     if (x < 0 || x > 1 || y < 0 || y > 1) return;
-    openComposer(x, y, e.clientX, e.clientY);
+    if (S.pinMode === 'memo') openMemoEditor(x, y, e.clientX, e.clientY);
+    else openComposer(x, y, e.clientX, e.clientY);
   });
 
   // 마우스 휠 / 트랙패드: 한 번의 제스처에 한 페이지
@@ -1985,12 +2259,20 @@ function bindReader() {
 
   // 질문 창
   const cmp = $('#cmp-text');
+  attachSymbolConvert(cmp);
   cmp.addEventListener('input', () => { autoGrow(cmp, 200); updateComposerSend(); });
   cmp.addEventListener('keydown', (e) => {
     if (isSendKey(e)) { e.preventDefault(); sendComposer(); }
   });
   $('#cmp-send').onclick = sendComposer;
   $('#cmp-cancel').onclick = () => closeComposer(true);
+
+  // 메모 편집 창
+  const memo = $('#memo-text');
+  attachSymbolConvert(memo);
+  memo.addEventListener('input', onMemoInput);
+  $('#memo-close').onclick = closeMemoEditor;
+  $('#memo-delete').onclick = deleteMemo;
 }
 
 let layoutQueued = false;
@@ -2016,6 +2298,7 @@ function onKeyDown(e) {
     return;
   }
   if (e.key === 'Escape') {
+    if (S.memoEd) { closeMemoEditor(); return; }
     if (!$('#composer').classList.contains('hidden')) { closeComposer(); return; }
     if (typing) { e.target.blur(); return; }
     if (S.selected || S.noteMode) { backToList(); return; }
@@ -2023,7 +2306,8 @@ function onKeyDown(e) {
   }
   if (e.key === 'F11' && S.native) { e.preventDefault(); toggleFullscreen(); return; }
   if (typing || e.altKey || e.ctrlKey || e.metaKey) return;
-  if (e.code === 'KeyP') { e.preventDefault(); togglePins(); return; } // 한글 입력 상태에서도 동작
+  if (e.code === 'KeyP') { e.preventDefault(); closeMenu(); togglePins(); return; } // 한글 입력 상태에서도 동작
+  if (e.code === 'KeyM') { e.preventDefault(); closeMenu(); setPinMode(S.pinMode === 'memo' ? 'question' : 'memo'); return; }
   const pageMode = S.fit === 'page';
   switch (e.key) {
     case 'ArrowRight': nextPage(); break;
@@ -2122,6 +2406,13 @@ function openSettings() {
     <textarea class="input" id="set-custom" rows="3"
       placeholder="예: 비유를 많이 들어 주세요. 시험에 나올 만한 포인트도 짚어 주세요.">${esc(s.custom_instructions || '')}</textarea>
 
+    <label class="field-label" for="set-symbols">수학 기호 바꾸기 (선택)</label>
+    <textarea class="input" id="set-symbols" rows="3" maxlength="4000" spellcheck="false"
+      placeholder="한 줄에 하나씩 적어요. 예: 고윳값=λ">${esc(s.symbol_map || '')}</textarea>
+    <p class="hint">메모나 질문에 낱말을 적고 Tab을 누르면 기호로 바뀌어요. 여기 적은 낱말이 기본 목록보다 먼저예요.</p>
+    <details class="symbol-list"><summary>기본 목록 보기</summary><div>${Object.entries(DEFAULT_SYMBOLS).map(([w, sym]) =>
+      `<span>${esc(w)} <b>${esc(sym)}</b></span>`).join('')}</div></details>
+
     <div class="field-row" style="margin-top:16px;align-items:center">
       <button class="btn" id="set-test">저장하고 연결 테스트</button>
       <span class="hint" style="margin:0">짧은 답이 오면 연결된 거예요.</span>
@@ -2183,6 +2474,7 @@ function openSettings() {
       local_url: m.querySelector('#set-local-url').value.trim(),
       local_model: m.querySelector('#set-local-model').value.trim(),
       custom_instructions: m.querySelector('#set-custom').value,
+      symbol_map: m.querySelector('#set-symbols').value,
       model_mode: mode,
       summary_tier: m.querySelector('#set-summary-tier').value,
       ...syncUi.payload(),
@@ -2299,6 +2591,7 @@ async function onRemoteChanges() {
   if (S.view === 'library') { loadLibrary(); return; }
   if (S.view !== 'reader' || !S.doc) return;
   await refreshPins();
+  refreshMemoEditor();
   if (S.thread) {
     const id = S.thread.pin.id;
     if (!S.pins.some((p) => p.id === id)) {
@@ -2558,7 +2851,9 @@ function bindGlobal() {
   });
   $('#lib-main').addEventListener('scroll', closeMenu);
   document.addEventListener('pointerdown', (e) => {
-    if (!e.target.closest('#pop-menu') && !e.target.closest('.card-menu')) closeMenu();
+    if (!e.target.closest('#pop-menu') && !e.target.closest('.card-menu') && !e.target.closest('#rd-pins')) closeMenu();
+    // 메모장 밖을 누르면 닫아요. 페이지 위(#stage)는 bindReader 에서 처리해요
+    if (S.memoEd && !e.target.closest('#memo-editor, #modal-root, #toast-root, #stage')) closeMemoEditor();
   }, true);
   $('#lib-search').addEventListener('input', (e) => { S.search = e.target.value; renderLibrary(); });
   $('#lib-new-folder').onclick = newFolderDialog;
@@ -2592,7 +2887,8 @@ function bindGlobal() {
     e.preventDefault();
     if (/^https?:/.test(a.getAttribute('href'))) post('/api/open_url', { url: a.getAttribute('href') }).catch(() => {});
   });
-  window.addEventListener('beforeunload', flushProgress);
+  window.addEventListener('blur', () => { if (S.memoEd) saveMemo(S.memoEd); });
+  window.addEventListener('beforeunload', () => { flushProgress(); closeMemoEditor(); });
 }
 
 // ------------------------------------------------------------------ 업데이트 알림
@@ -2647,7 +2943,7 @@ function paintUpdate() {
     btns += '<button class="btn ghost" id="upd-later">나중에</button>';
   } else {
     title = `${i.peer_name || '다른 컴퓨터'}에 새 버전이 있어요`;
-    text = `${i.peer_name || '다른 컴퓨터'}: ${i.peer_version}, 이 컴퓨터: ${i.current}. GitHub에 올라왔는지 확인해 볼까요?`;
+    text = `${i.peer_name || '다른 컴퓨터'}: ${i.peer_version}, 이 컴퓨터: ${i.current}. GitHub에 올라왔는지 확인해 볼까요?\n0.4.x에서는 메모 핀이 질문 없는 핀으로 보여요. 두 컴퓨터를 모두 새 버전으로 올려 주세요.`;
     btns = '<button class="btn" id="upd-check">확인</button><button class="btn ghost" id="upd-later">나중에</button>';
   }
   const busy = UPD.phase ? '<span class="spinner small"></span>' : '';
@@ -2687,6 +2983,7 @@ async function restartApp() {
     const ok = await confirmDialog('아직 진행 중인 답변이나 검토가 있어요. 다시 켜면 멈춰요. 그래도 다시 켤까요?', '다시 켜기');
     if (!ok) return;
   }
+  await closeMemoEditor();
   UPD.phase = 'restarting';
   paintUpdate();
   try {
