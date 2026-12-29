@@ -28,7 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlparse
 
-from . import ai, config, db, library, pdfdoc
+from . import ai, config, db, library, pdfdoc, updater
 
 log = logging.getLogger("studypin.sync")
 
@@ -52,10 +52,11 @@ FILE_RETRY = 1800  # 받거나 보내지 못한 교안은 30분 뒤에 다시 �
 # 보내는 칸 (정수 id, path, session_* 은 보내지 않아요)
 _COLUMNS = {
     "documents": "id, title, page_count, last_page, max_page, opened_at, progress_updated_at",
-    "pins": "uid, doc_id, page, x, y, status, title, deleted, created_at, updated_at, origin, flag, deep_sticky",
+    "pins": "uid, doc_id, page, x, y, status, title, deleted, created_at, updated_at, origin, flag, deep_sticky, "
+            "kind, memo",
     "messages": "uid, pin_uid, role, content, created_at, origin, ai, kind, verdict, review_of, model, tier, "
                 "tier_reason",
-    "notes": "uid, doc_id, content, pin_count, q_count, deleted, created_at, updated_at, origin",
+    "notes": "uid, doc_id, content, pin_count, q_count, memo_count, deleted, created_at, updated_at, origin",
 }
 _TABLES = tuple(_COLUMNS)
 _DOC_ID = re.compile(r"^[0-9a-f]{1,64}$")
@@ -286,37 +287,47 @@ def _apply_pin(p: dict, deleted_ids: list) -> bool:
     # 0.3.x 기기는 deep_sticky 를 보내지 않아요. 그때도 이 기기의 값을 그대로 둬요.
     has_sticky = "deep_sticky" in p
     sticky = 1 if p.get("deep_sticky") else 0
+    # 0.4.x 기기는 kind, memo 를 보내지 않아요. 또 0.4.x 에서 올라온 기기는 메모 핀을 빈 질문 핀으로 알고 있을 수 있어요.
+    # 그래서 상대가 메모 핀이라고 보낼 때만 메모를 받고, 아니면 이 기기의 메모를 그대로 둬요.
+    kind = "memo" if p.get("kind") == "memo" else "question"
+    has_memo = kind == "memo" and "memo" in p
+    memo = _str(p.get("memo"), db.MEMO_MAX) if has_memo else ""
     local = db.get_pin_by_uid(uid)
     if local is None:
         doc_id = _doc(p.get("doc_id"))
         n = db.one("SELECT COALESCE(MAX(num), 0) + 1 AS n FROM pins WHERE doc_id=?", (doc_id,))["n"]
         db.execute(
             "INSERT INTO pins(doc_id, num, page, x, y, status, title, created_at, updated_at, uid, rev, deleted, "
-            "origin, flag, deep_sticky) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "origin, flag, deep_sticky, kind, memo) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (doc_id, n, max(0, _int(p.get("page"))), min(1.0, max(0.0, _num(p.get("x")))),
              min(1.0, max(0.0, _num(p.get("y")))), status, title, _num(p.get("created_at"), updated), updated,
-             uid, db.next_rev(), deleted, origin, flag, sticky),
+             uid, db.next_rev(), deleted, origin, flag, sticky, kind, memo),
         )
         return True
     # 상태, 제목, 빨간 핀 표시는 더 나중에 바뀐 쪽을 따라요 (LWW). 삭제는 한 번 되면 되돌리지 않아요.
     new = {
         "status": local["status"], "title": local["title"], "updated_at": local["updated_at"],
         "origin": local["origin"], "deleted": max(local["deleted"] or 0, deleted), "flag": local["flag"] or 0,
-        "deep_sticky": local["deep_sticky"] or 0,
+        "deep_sticky": local["deep_sticky"] or 0, "kind": local["kind"], "memo": local["memo"] or "",
     }
+    # kind 는 바꾸지 않아요. 딱 하나, 이 기기가 0.4.x 일 때 질문 핀으로 잘못 받아 둔 메모 핀은 메모 핀으로 바로잡아요.
+    if has_memo and local["kind"] != "memo":
+        new.update(kind="memo", memo=memo, title=title)
     if (updated, origin) > (local["updated_at"] or 0, local["origin"] or ""):
         new.update(status=status, title=title, updated_at=updated, origin=origin)
         if has_flag:
             new["flag"] = flag
         if has_sticky:
             new["deep_sticky"] = sticky
+        if has_memo:
+            new["memo"] = memo
     if all(new[k] == ((local[k] or 0) if k in ("flag", "deep_sticky") else local[k]) for k in new):
         return False
     db.execute(
-        "UPDATE pins SET status=?, title=?, updated_at=?, origin=?, deleted=?, flag=?, deep_sticky=?, rev=? "
-        "WHERE id=?",
+        "UPDATE pins SET status=?, title=?, updated_at=?, origin=?, deleted=?, flag=?, deep_sticky=?, "
+        "kind=?, memo=?, rev=? WHERE id=?",
         (new["status"], new["title"], new["updated_at"], new["origin"], new["deleted"], new["flag"],
-         new["deep_sticky"], db.next_rev(), local["id"]),
+         new["deep_sticky"], new["kind"], new["memo"], db.next_rev(), local["id"]),
     )
     if new["deleted"] and not local["deleted"]:
         db.clear_session(local["id"])
@@ -364,9 +375,10 @@ def _apply_note(n: dict) -> bool:
     if local is None:
         created = _num(n.get("created_at"), updated)
         db.execute(
-            "INSERT INTO notes(doc_id, content, pin_count, q_count, created_at, updated_at, uid, rev, deleted, origin) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?)",
+            "INSERT INTO notes(doc_id, content, pin_count, q_count, memo_count, created_at, updated_at, uid, rev, "
+            "deleted, origin) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (_doc(n.get("doc_id")), _str(n.get("content")), _int(n.get("pin_count")), _int(n.get("q_count")),
+             _int(n.get("memo_count")),
              created, updated or created, uid, db.next_rev(), deleted, _str(n.get("origin"), 64)),
         )
         return True
@@ -1124,6 +1136,11 @@ def sync_once(timeout: float = REQUEST_TIMEOUT) -> dict:
                 recv = 0
             if sent > db.current_rev():
                 sent = 0
+            # 기준 컴퓨터가 0.4.x 일 때 보낸 메모는 내용이 버려졌어요. 0.5.0 이상으로 올라오면 처음부터 다시 보내요
+            memo_key = f"memo_ok:{peer_id}"
+            memo_ok = updater.version_tuple(str(info.get("app_version") or "0")) >= (0, 5, 0)
+            if memo_ok and db.get_meta(memo_key) != "1":
+                sent = 0
             name = str(info.get("device_name") or "기준 컴퓨터")
             _set_status(peer_version=str(info.get("app_version") or "")[:20])
             got = given = 0
@@ -1142,6 +1159,7 @@ def sync_once(timeout: float = REQUEST_TIMEOUT) -> dict:
                 db.save_peer(peer_id, name=name, recv_rev=recv, sent_rev=sent, last_sync=time.time(), last_error=None)
                 if not (out.get("has_more") or incoming.get("has_more")):
                     break
+            db.set_meta(memo_key, 1 if memo_ok else 0)
             files = sync_files(host, port, key)
             msg = files.get("skipped") or (f"교안 {files['errors']}개를 주고받지 못했어요. 30분 뒤에 다시 해 봐요."
                                             if files["errors"] else "")

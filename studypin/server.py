@@ -185,10 +185,14 @@ def _doc_path(doc_id: str) -> str:
 
 
 def _pin_out(p: dict) -> dict:
+    if p.get("kind") == "memo":  # 메모 핀에는 질문, 답, 해결 표시가 없어요
+        p = {k: p.get(k) for k in ("id", "num", "page", "x", "y", "title", "kind", "memo", "updated_at")}
+        p["status"] = "open"
     job = ai.running_job(p["id"])
     return {
         "id": p["id"], "num": p["num"], "page": p["page"], "x": p["x"], "y": p["y"],
         "status": p["status"], "title": p.get("title") or "",
+        "kind": p.get("kind") or "question", "memo": p.get("memo") or "",
         "msg_count": p.get("msg_count") or 0,
         "q_count": p.get("q_count") or 0,
         "answered": p.get("last_role") == "assistant",
@@ -206,6 +210,23 @@ def _get_pin(pin_id: str) -> dict:
     if not pin or pin.get("deleted"):
         raise ApiError(404, "핀을 찾을 수 없어요. 다른 기기에서 삭제됐을 수 있어요.")
     return pin
+
+
+def _question_pin(pin_id: str) -> dict:
+    pin = _get_pin(pin_id)
+    if pin["kind"] == "memo":
+        raise ApiError(400, "메모 핀에는 질문할 수 없어요.")
+    return pin
+
+
+def _memo_text(body: dict) -> str:
+    memo = body.get("memo")
+    if not isinstance(memo, str):
+        raise ApiError(400, "메모 값이 잘못됐어요.")
+    memo = memo.strip()
+    if len(memo) > db.MEMO_MAX:
+        raise ApiError(400, f"메모는 {db.MEMO_MAX:,}자까지 쓸 수 있어요.")
+    return memo
 
 
 def _tier(body: dict) -> str | None:
@@ -315,6 +336,7 @@ def r_settings(h, body):
     changes: dict = {}
     for key in ("backend", "claude_path", "claude_model", "api_model", "local_url", "local_model", "custom_instructions",
                 "split", "fit_mode", "panel_hidden", "pins_hidden", "model_mode", "summary_tier",
+                "pin_mode", "symbol_map",
                 *config.TIER_MODEL_KEYS,
                 "sync_role", "sync_port", "sync_host", "device_name"):
         if key in body:
@@ -479,6 +501,34 @@ def r_create_pin(h, body):
             "job_id": job.id}
 
 
+@route("POST", "/api/memos")
+def r_create_memo(h, body):
+    """메모 핀 만들기 (AI는 부르지 않아요)."""
+    doc_id = str(body.get("doc_id") or "")
+    memo = _memo_text(body)
+    if not memo:
+        raise ApiError(400, "메모를 입력해 주세요.")
+    doc = db.get_document(doc_id)
+    if not doc:
+        raise ApiError(404, "문서를 찾을 수 없어요.")
+    page = _int(body.get("page"), "페이지")
+    if page < 0 or (doc["page_count"] and page >= doc["page_count"]):
+        raise ApiError(400, "페이지 값이 잘못됐어요.")
+    pin = db.create_memo_pin(doc_id, page, _float01(body.get("x"), "x"), _float01(body.get("y"), "y"), memo)
+    return {"pin": _pin_out(pin)}
+
+
+@route("POST", r"/api/pins/(\d+)/memo")
+def r_memo(h, body, pin_id):
+    pin = _get_pin(pin_id)
+    if pin["kind"] != "memo":
+        raise ApiError(400, "질문 핀에는 메모를 쓸 수 없어요.")
+    memo = _memo_text(body)
+    if memo != pin["memo"]:
+        pin = db.set_memo(pin["id"], memo)
+    return {"pin": _pin_out(pin)}
+
+
 @route("GET", r"/api/pins/(\d+)")
 def r_pin(h, body, pin_id):
     pin = _get_pin(pin_id)
@@ -503,7 +553,7 @@ def r_pin(h, body, pin_id):
 
 @route("POST", r"/api/pins/(\d+)/ask")
 def r_ask(h, body, pin_id):
-    pin = _get_pin(pin_id)
+    pin = _question_pin(pin_id)
     question = str(body.get("question") or "").strip()
     if not question:
         raise ApiError(400, "질문을 입력해 주세요.")
@@ -519,7 +569,7 @@ def r_ask(h, body, pin_id):
 @route("POST", r"/api/pins/(\d+)/deeper")
 def r_deeper(h, body, pin_id):
     """[더 깊게 다시 답하기]: 마지막 답을 '깊게' 단계 모델로 다시 받아요. 이 핀은 해결할 때까지 계속 깊게 답해요."""
-    pin = _get_pin(pin_id)
+    pin = _question_pin(pin_id)
     if not ai.routing_on(config.get()):
         raise ApiError(400, "설정의 모델 선택이 '자동'일 때만 쓸 수 있어요.")
     if ai.running_job(pin["id"]):
@@ -540,7 +590,7 @@ def r_deeper(h, body, pin_id):
 
 @route("POST", r"/api/pins/(\d+)/retry")
 def r_retry(h, body, pin_id):
-    pin = _get_pin(pin_id)
+    pin = _question_pin(pin_id)
     msgs = db.list_messages(pin["id"])
     if not msgs or msgs[-1]["role"] != "user":
         raise ApiError(400, "다시 보낼 질문이 없어요.")
@@ -550,7 +600,7 @@ def r_retry(h, body, pin_id):
 
 @route("POST", r"/api/pins/(\d+)/status")
 def r_status(h, body, pin_id):
-    pin = _get_pin(pin_id)
+    pin = _question_pin(pin_id)
     status = body.get("status")
     if status not in ("open", "resolved"):
         raise ApiError(400, "상태 값이 잘못됐어요.")
@@ -561,7 +611,7 @@ def r_status(h, body, pin_id):
 @route("POST", r"/api/pins/(\d+)/flag")
 def r_flag(h, body, pin_id):
     """빨간 핀 표시를 끄거나 켜요 ([확인했어요] 버튼)."""
-    pin = _get_pin(pin_id)
+    pin = _question_pin(pin_id)
     flag = 1 if body.get("flag") else 0
     if (pin.get("flag") or 0) != flag:
         db.set_pin_flag(pin["id"], flag)
@@ -638,7 +688,8 @@ def r_note_export(h, body, note_id):
     meta = (
         f"> 교안 파일: {pdf.name}  \n"
         f"> 만든 시각: {time.strftime('%Y-%m-%d %H:%M', when)}  \n"
-        f"> 기준: 핀 {note['pin_count']}개, 질문 {note['q_count']}개\n\n"
+        f"> 기준: 핀 {note['pin_count']}개, 질문 {note['q_count']}개"
+        + (f", 메모 {note['memo_count']}개" if note.get("memo_count") else "") + "\n\n"
     )
     with open(target, "w", encoding="utf-8") as f:
         f.write(meta + note["content"].strip() + "\n")

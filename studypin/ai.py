@@ -944,6 +944,7 @@ SUMMARY_PROMPT = """너는 학생의 학습 코치야. 아래는 학생이 한 �
 규칙:
 - 학생의 질문 내용과 횟수, 미해결 여부, 같은 개념을 반복해서 물었는지를 근거로 판단해.
   근거 없이 추측하지 말고, 질문에 없는 약점을 지어내지 마.
+- 학생이 직접 쓴 메모가 있으면, 학생이 이해한 내용으로 존중해서 노트에 반영하되, 틀린 부분은 부드럽게 바로잡아 줘.
 - 쪽 번호는 [[p.12]] 형식으로 적어.
 - 수식은 LaTeX 대신 일반 텍스트와 유니코드 기호로 써.
 - 한국어 존댓말이 아니라 노트체(~함, ~임)로 간결하게 써.
@@ -960,6 +961,7 @@ SUMMARY_PROMPT = """너는 학생의 학습 코치야. 아래는 학생이 한 �
 SUMMARY_MAX_CHARS = 60000
 SUMMARY_NEAR_CHARS = 400
 SUMMARY_ANSWER_LIMITS = (1200, 800, 500, 300)
+SUMMARY_MEMO_LIMITS = (600, 300, 150)
 
 
 def _clip(text: str, limit: int) -> str:
@@ -981,13 +983,17 @@ def _qa_pairs(msgs: list[dict]) -> list[list]:
     return pairs
 
 
-def build_summary_input(doc_id: str) -> tuple[str, int, int]:
-    """요약에 넣을 자료 (텍스트, 핀 수, 질문 수). 이미지는 보내지 않아요."""
+def build_summary_input(doc_id: str) -> tuple[str, int, int, int]:
+    """요약에 넣을 자료 (텍스트, 질문 핀 수, 질문 수, 메모 수). 이미지는 보내지 않아요."""
     doc = db.get_document(doc_id) or {}
     path = library.resolve(doc_id)
     title = doc.get("title") or (Path(path).stem if path else "교안")
     items = []
     for pin in db.list_pins(doc_id):  # 페이지, 핀 번호 순서
+        if pin["kind"] == "memo":
+            if (pin["memo"] or "").strip():
+                items.append({"pin": pin, "pairs": [], "memo": pin["memo"]})
+            continue
         pairs = _qa_pairs(db.list_messages(pin["id"]))
         if not pairs:
             continue
@@ -1000,16 +1006,22 @@ def build_summary_input(doc_id: str) -> tuple[str, int, int]:
         items.append({"pin": pin, "pairs": pairs, "near": _clip(re.sub(r"\s+", " ", near), SUMMARY_NEAR_CHARS)})
     q_count = sum(len(it["pairs"]) for it in items)
     a_count = sum(1 for it in items for _q, a in it["pairs"] if a is not None)
+    memo_count = sum(1 for it in items if "memo" in it)
+    pin_count = len(items) - memo_count
     header = (
         f"[교안 제목] {title} (총 {doc.get('page_count') or '?'}쪽)\n"
-        f"[기록] 핀 {len(items)}개, 질문 {q_count}개, 답을 받은 질문 {a_count}개\n"
-        "아래는 핀별 질문 기록이에요. 노트 제목에는 위의 교안 제목을 써."
+        f"[기록] 핀 {pin_count}개, 질문 {q_count}개, 답을 받은 질문 {a_count}개, 메모 {memo_count}개\n"
+        "아래는 핀별 질문 기록과 학생이 직접 쓴 메모예요. 노트 제목에는 위의 교안 제목을 써."
     )
 
-    def render(limit: int, dropped: set, with_near: bool = True) -> str:
+    def render(limit: int, dropped: set, memo_limit: int, with_near: bool = True) -> str:
         parts = [header]
         for it in items:
             pin = it["pin"]
+            if "memo" in it:
+                if pin["id"] not in dropped:
+                    parts.append(f"## 메모 · {pin['page'] + 1}쪽\n{_clip(it['memo'], memo_limit)}")
+                continue
             status = "해결됨" if pin["status"] == "resolved" else "미해결"
             lines = [f"## 핀 {pin['num']} · {pin['page'] + 1}쪽 · 상태: {status} · 질문 {len(it['pairs'])}개"]
             if with_near and it["near"]:
@@ -1025,19 +1037,20 @@ def build_summary_input(doc_id: str) -> tuple[str, int, int]:
             parts.append("\n".join(lines))
         return "\n\n".join(parts)
 
-    # 너무 길면 답변부터 줄이고, 그래도 길면 오래된 핀의 답변을 생략해요
-    for limit in SUMMARY_ANSWER_LIMITS:
-        text = render(limit, set())
+    # 너무 길면 답변 → 메모 순서로 줄이고, 그래도 길면 오래된 핀의 답변과 메모를 생략해요
+    steps = [(limit, SUMMARY_MEMO_LIMITS[0]) for limit in SUMMARY_ANSWER_LIMITS]
+    steps += [(SUMMARY_ANSWER_LIMITS[-1], memo_limit) for memo_limit in SUMMARY_MEMO_LIMITS[1:]]
+    for limit, memo_limit in steps:
+        text = render(limit, set(), memo_limit)
         if len(text) <= SUMMARY_MAX_CHARS:
-            return text, len(items), q_count
+            return text, pin_count, q_count, memo_count
     dropped: set = set()
-    limit = SUMMARY_ANSWER_LIMITS[-1]
     for it in sorted(items, key=lambda x: x["pin"].get("created_at") or 0):
         dropped.add(it["pin"]["id"])
-        text = render(limit, dropped)
+        text = render(limit, dropped, memo_limit)
         if len(text) <= SUMMARY_MAX_CHARS:
-            return text, len(items), q_count
-    return render(limit, dropped, with_near=False), len(items), q_count
+            return text, pin_count, q_count, memo_count
+    return render(limit, dropped, memo_limit, with_near=False), pin_count, q_count, memo_count
 
 
 def start_summary(doc_id: str) -> Job:
@@ -1063,7 +1076,7 @@ def running_summary(doc_id: str) -> Job | None:
 def _run_summary_job(job: Job) -> None:
     try:
         job.note = "질문을 모으는 중…"
-        text_in, pin_count, q_count = build_summary_input(job.doc_id)
+        text_in, pin_count, q_count, memo_count = build_summary_input(job.doc_id)
         if not q_count:
             raise AIError("요약할 질문이 없어요.")
         settings = config.get()
@@ -1085,7 +1098,7 @@ def _run_summary_job(job: Job) -> None:
             return
         if not text:
             raise AIError("빈 노트를 받았어요. 다시 시도해 주세요.")
-        job.note_id = db.add_note(job.doc_id, text, pin_count, q_count)
+        job.note_id = db.add_note(job.doc_id, text, pin_count, q_count, memo_count)
         job.text = text
         job.status = "done"
     except AIError as e:
@@ -1167,7 +1180,7 @@ def review_targets(doc_id: str) -> list[tuple[dict, dict]]:
     """아직 검토하지 않은 로컬 AI 답 (핀, 메시지) 목록. 페이지, 핀 번호, 시간 순서예요."""
     out = []
     for pin in db.list_pins(doc_id):
-        if not pin.get("unreviewed"):
+        if pin["kind"] == "memo" or not pin.get("unreviewed"):
             continue
         msgs = db.list_messages(pin["id"])
         done = {m.get("review_of") for m in msgs if m.get("kind") == "review"}

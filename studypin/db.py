@@ -19,7 +19,8 @@ _conn: sqlite3.Connection | None = None
 _lock = threading.RLock()
 _device_id = ""
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+MEMO_MAX = 20000  # 메모 하나의 최대 글자 수
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -87,7 +88,7 @@ CREATE TABLE IF NOT EXISTS sync_pending (  -- 핀이 아직 없어서 보류한 
 );
 """
 
-# v3에서 추가하는 칸: (표, 칸, 정의)
+# v3부터 추가한 칸: (표, 칸, 정의)
 _V3_COLUMNS = [
     ("pins", "uid", "TEXT"),
     ("pins", "rev", "INTEGER DEFAULT 0"),
@@ -115,6 +116,10 @@ _V3_COLUMNS = [
     ("messages", "tier", "TEXT"),         # "light" | "normal" | "deep"
     ("messages", "tier_reason", "TEXT"),  # 그 단계를 고른 이유 (화면 표시용)
     ("pins", "deep_sticky", "INTEGER DEFAULT 0"),  # 1 = [더 깊게]를 쓴 핀. 해결로 표시하면 0
+    # 0.5.0 (v4): 메모 핀
+    ("pins", "kind", "TEXT DEFAULT 'question'"),  # "question" | "memo". 만들 때 정해지고 바뀌지 않아요
+    ("pins", "memo", "TEXT DEFAULT ''"),          # 메모 내용 (질문 핀은 빈 글)
+    ("notes", "memo_count", "INTEGER DEFAULT 0"),  # 요약 노트에 반영한 메모 수
 ]
 
 _V3_INDEXES = """
@@ -238,21 +243,29 @@ def _columns(table: str) -> set[str]:
     return {r["name"] for r in query(f"PRAGMA table_info({table})")}
 
 
+def _backup_before(path: Path, version: int) -> None:
+    """버전을 올리기 전에, 데이터가 있으면 DB를 studypin.pre-v<버전>.db 로 한 번 백업해요."""
+    has_data = one("SELECT (SELECT COUNT(*) FROM pins) + (SELECT COUNT(*) FROM documents) "
+                   "+ (SELECT COUNT(*) FROM notes) AS n")["n"]
+    backup = path.with_name(f"{path.stem}.pre-v{version}.db")
+    if not has_data or backup.exists():
+        return
+    dst = sqlite3.connect(str(backup))
+    try:
+        _conn.backup(dst)
+    finally:
+        dst.close()
+    log.info("v%s 마이그레이션 전에 DB를 백업했어요: %s", version, backup)
+
+
 def _migrate(path: Path) -> None:
     global _device_id
     with _lock:
         version = int(get_meta("schema_version", "0") or 0)
         if version < 3:
-            has_data = one("SELECT (SELECT COUNT(*) FROM pins) + (SELECT COUNT(*) FROM documents) "
-                           "+ (SELECT COUNT(*) FROM notes) AS n")["n"]
-            backup = path.with_name(path.stem + ".pre-v3.db")
-            if has_data and not backup.exists():
-                dst = sqlite3.connect(str(backup))
-                try:
-                    _conn.backup(dst)
-                finally:
-                    dst.close()
-                log.info("v3 마이그레이션 전에 DB를 백업했어요: %s", backup)
+            _backup_before(path, 3)
+        elif version < 4:
+            _backup_before(path, 4)
         for table, col, decl in _V3_COLUMNS:
             if col not in _columns(table):
                 execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
@@ -281,7 +294,13 @@ def _migrate(path: Path) -> None:
                     for r in query(f"SELECT rowid AS k FROM {table} ORDER BY rowid"):
                         execute(f"UPDATE {table} SET rev=? WHERE rowid=?", (next_rev(), r["k"]))
                 set_meta("schema_version", SCHEMA_VERSION)
-            log.info("DB를 v3로 옮겼어요 (device_id=%s, rev=%s)", _device_id, current_rev())
+            log.info("DB를 v%s로 옮겼어요 (device_id=%s, rev=%s)", SCHEMA_VERSION, _device_id, current_rev())
+        elif version < 4:
+            with transaction():
+                # 0.4.x 일 때 받은 핀에는 메모 내용이 빠져 있을 수 있어요. 상대의 기록을 처음부터 다시 받아 채워요
+                execute("UPDATE sync_peers SET recv_rev=0")
+                set_meta("schema_version", SCHEMA_VERSION)
+            log.info("DB를 v%s로 옮겼어요", SCHEMA_VERSION)
 
 
 # ---------- 문서 ----------
@@ -324,9 +343,10 @@ def touch_opened(doc_id: str) -> None:
 
 
 def pin_stats() -> dict[str, dict]:
+    """문서별 질문 핀 개수 (메모 핀은 세지 않아요)."""
     rows = query(
         "SELECT doc_id, COUNT(*) AS total, SUM(CASE WHEN status='open' THEN 1 ELSE 0 END) AS open "
-        "FROM pins WHERE deleted=0 GROUP BY doc_id"
+        "FROM pins WHERE deleted=0 AND kind='question' GROUP BY doc_id"
     )
     return {r["doc_id"]: r for r in rows}
 
@@ -376,6 +396,29 @@ def create_pin(doc_id: str, page: int, x: float, y: float, title: str) -> dict:
             "VALUES(?,?,?,?,?, 'open', ?, ?, ?, ?, ?, 0, ?)",
             (doc_id, row["n"], page, x, y, title, now, now, new_uid(), next_rev(), _device_id),
         )
+        return get_pin(pin_id)
+
+
+def memo_title(memo: str) -> str:
+    """메모 핀의 제목: 메모 첫 줄의 앞 80자."""
+    lines = (memo or "").strip().splitlines()
+    return " ".join(lines[0].split())[:80] if lines else "메모"
+
+
+def create_memo_pin(doc_id: str, page: int, x: float, y: float, memo: str) -> dict:
+    with transaction():
+        pin = create_pin(doc_id, page, x, y, memo_title(memo))
+        execute("UPDATE pins SET kind='memo', memo=? WHERE id=?", (memo, pin["id"]))
+        return get_pin(pin["id"])
+
+
+def set_memo(pin_id: int, memo: str) -> dict:
+    with _lock:
+        pin = get_pin(pin_id)
+        if not pin or pin["kind"] != "memo":
+            raise ValueError("메모 핀이 아니에요")
+        execute("UPDATE pins SET memo=?, title=?, updated_at=?, rev=?, origin=? WHERE id=?",
+                (memo, memo_title(memo), time.time(), next_rev(), _device_id, pin_id))
         return get_pin(pin_id)
 
 
@@ -456,20 +499,20 @@ def tier_usage(since: float) -> dict[str, int]:
 
 # ---------- 요약 노트 ----------
 
-def add_note(doc_id: str, content: str, pin_count: int, q_count: int) -> int:
+def add_note(doc_id: str, content: str, pin_count: int, q_count: int, memo_count: int = 0) -> int:
     with _lock:
         now = time.time()
         return execute(
-            "INSERT INTO notes(doc_id, content, pin_count, q_count, created_at, updated_at, uid, rev, deleted, origin) "
-            "VALUES(?,?,?,?,?,?,?,?,0,?)",
-            (doc_id, content, pin_count, q_count, now, now, new_uid(), next_rev(), _device_id),
+            "INSERT INTO notes(doc_id, content, pin_count, q_count, memo_count, created_at, updated_at, uid, rev, "
+            "deleted, origin) VALUES(?,?,?,?,?,?,?,?,?,0,?)",
+            (doc_id, content, pin_count, q_count, memo_count, now, now, new_uid(), next_rev(), _device_id),
         )
 
 
 def list_notes(doc_id: str) -> list[dict]:
     """노트 목록 (최신순, 본문 제외)."""
     return query(
-        "SELECT id, doc_id, pin_count, q_count, created_at FROM notes WHERE doc_id=? AND deleted=0 "
+        "SELECT id, doc_id, pin_count, q_count, memo_count, created_at FROM notes WHERE doc_id=? AND deleted=0 "
         "ORDER BY created_at DESC, id DESC",
         (doc_id,),
     )

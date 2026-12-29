@@ -8,7 +8,7 @@ import threading
 from pathlib import Path
 
 APP_NAME = "StudyPin"
-APP_VERSION = "0.4.0"
+APP_VERSION = "0.5.0"
 
 # 앱 코드가 있는 폴더 (StudyPin/)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -59,6 +59,8 @@ DEFAULTS: dict = {
     "fit_mode": "page",  # "page"(쪽 맞춤) | "width"(폭 맞춤)
     "panel_hidden": False,
     "pins_hidden": False,  # 공부할 때 페이지 위의 핀 숨기기
+    "pin_mode": "question",  # 페이지를 클릭하면: "question"(질문 핀) | "memo"(메모 핀)
+    "symbol_map": "",  # 내가 추가한 수학 기호 (한 줄에 "낱말=기호" 하나)
     # 기기 간 동기화 (설정은 기기마다 따로예요. 동기화하지 않아요)
     "sync_role": "off",  # "off" | "host"(기준 컴퓨터) | "client"(기준 컴퓨터와 맞추기)
     "sync_port": 47321,  # 기준 컴퓨터가 여는 포트
@@ -78,6 +80,26 @@ _settings: dict | None = None
 def ensure_dirs() -> None:
     for d in (DATA_DIR, WORK_DIR, PIN_IMG_DIR):
         d.mkdir(parents=True, exist_ok=True)
+
+
+SYMBOL_MAP_MAX = 4000
+SYMBOL_MAP_LINES = 200
+
+
+def _clean_symbol_map(text: str) -> str:
+    """'낱말=기호' 모양인 줄만 남겨요 (최대 4,000자, 200줄)."""
+    lines = []
+    size = 0
+    for line in text.splitlines():
+        word, eq, symbol = line.partition("=")
+        if not eq or not word.strip() or not symbol.strip():
+            continue
+        line = f"{word.strip()}={symbol.strip()}"
+        size += len(line) + 1
+        if len(lines) >= SYMBOL_MAP_LINES or size > SYMBOL_MAP_MAX:
+            break
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _validate(data: dict) -> dict:
@@ -117,6 +139,9 @@ def _validate(data: dict) -> dict:
             out[key] = DEFAULTS[key]
     if out["summary_tier"] not in TIERS:
         out["summary_tier"] = "normal"
+    if out["pin_mode"] not in ("question", "memo"):
+        out["pin_mode"] = "question"
+    out["symbol_map"] = _clean_symbol_map(out["symbol_map"])
     if out["sync_role"] not in ("off", "host", "client"):
         out["sync_role"] = "off"
     if not 1024 <= out["sync_port"] <= 65535:
