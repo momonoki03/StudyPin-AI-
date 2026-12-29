@@ -336,7 +336,7 @@ def r_settings(h, body):
     changes: dict = {}
     for key in ("backend", "claude_path", "claude_model", "api_model", "local_url", "local_model", "custom_instructions",
                 "split", "fit_mode", "panel_hidden", "pins_hidden", "model_mode", "summary_tier",
-                "pin_mode", "symbol_map",
+                "pin_mode", "pin_buttons", "symbol_map",
                 *config.TIER_MODEL_KEYS,
                 "sync_role", "sync_port", "sync_host", "device_name"):
         if key in body:

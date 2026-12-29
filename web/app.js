@@ -30,6 +30,8 @@ const ICONS = {
   note: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/>',
   close: '<path d="M18 6L6 18M6 6l12 12"/>',
   pinOn: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
+  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  eyeOff: '<path d="M9.9 5.2A10 10 0 0 1 12 5c6.4 0 10 7 10 7a17 17 0 0 1-3 3.8M6.3 6.4A16.5 16.5 0 0 0 2 12s3.6 7 10 7a10 10 0 0 0 5-1.4M9.9 9.9a3 3 0 0 0 4.2 4.2"/><path d="M3 3l18 18"/>',
   memo: '<path d="M4 20l1-4L16.5 4.5a2.1 2.1 0 0 1 3 3L8 19z"/><path d="M14.5 6.5l3 3"/>',
   memoOff: '<path d="M4 20l1-4 5.2-5.2M13 8l3.5-3.5a2.1 2.1 0 0 1 3 3L16 11M13.2 13.8L8 19l-4 1"/><path d="M3 3l18 18"/>',
   pinOff: '<path d="M8.2 4.6A6.5 6.5 0 0 1 18.5 10c0 1.9-.8 3.8-1.8 5.4M14.6 18.4C13.2 20 12 21 12 21s-6.5-5.6-6.5-11c0-.9.2-1.8.5-2.6"/><path d="M3 3l18 18"/>',
@@ -864,6 +866,21 @@ function applyReaderPrefs() {
   pinBtn.innerHTML = icon(memoMode ? (S.pinsHidden ? 'memoOff' : 'memo') : (S.pinsHidden ? 'pinOff' : 'pinOn'));
   pinBtn.classList.toggle('on', S.pinsHidden);
   pinBtn.title = `핀: ${memoMode ? '메모' : '질문'} 모드${S.pinsHidden ? ', 숨김' : ''} (M으로 바꾸기, P로 ${S.pinsHidden ? '보이기' : '숨기기'})`;
+  // 버튼을 따로 두는 방식: 질문 핀 | 메모 핀 | 숨기기
+  const split = S.settings.pin_buttons !== 'menu';
+  pinBtn.classList.toggle('hidden', split);
+  $('#rd-pin-tools').classList.toggle('hidden', !split);
+  [['#rd-pin-q', !memoMode, '질문 핀: 페이지를 클릭하면 AI에게 질문해요'],
+    ['#rd-pin-m', memoMode, '메모 핀: 페이지를 클릭하면 메모를 적어요']].forEach(([sel, on, tip]) => {
+    const b = $(sel);
+    b.classList.toggle('on', on);
+    b.setAttribute('aria-pressed', on);
+    b.title = `${tip} (M으로 바꾸기)`;
+  });
+  const hideBtn = $('#rd-pin-hide');
+  hideBtn.innerHTML = icon(S.pinsHidden ? 'eyeOff' : 'eye');
+  hideBtn.classList.toggle('on', S.pinsHidden);
+  hideBtn.title = S.pinsHidden ? '핀이 숨겨져 있어요. 누르면 다시 보여요 (P)' : '페이지의 핀 숨기기 (P)';
   const fitBtn = $('#rd-fit');
   fitBtn.innerHTML = icon(S.fit === 'page' ? 'fitPage' : 'fitWidth');
   fitBtn.title = S.fit === 'page' ? '지금: 쪽 맞춤 (클릭하면 폭 맞춤)' : '지금: 폭 맞춤 (클릭하면 쪽 맞춤)';
@@ -2166,6 +2183,9 @@ function bindReader() {
   $('#edge-next').onclick = nextPage;
   $('#rd-fit').onclick = toggleFit;
   $('#rd-pins').onclick = openPinMenu;
+  $('#rd-pin-q').onclick = () => { if (S.pinMode !== 'question') setPinMode('question'); };
+  $('#rd-pin-m').onclick = () => { if (S.pinMode !== 'memo') setPinMode('memo'); };
+  $('#rd-pin-hide').onclick = togglePins;
   $('#rd-full').onclick = toggleFullscreen;
   $('#rd-panel').onclick = () => setPanelHidden(!S.panelHidden);
   $('#rd-settings').onclick = openSettings;
@@ -2406,6 +2426,14 @@ function openSettings() {
     <textarea class="input" id="set-custom" rows="3"
       placeholder="예: 비유를 많이 들어 주세요. 시험에 나올 만한 포인트도 짚어 주세요.">${esc(s.custom_instructions || '')}</textarea>
 
+    <label class="field-label">위쪽 핀 버튼</label>
+    <div class="seg" id="set-pin-buttons">
+      <label data-v="split"><span class="t">따로 두기</span>
+        <span class="d">질문 핀, 메모 핀, 숨기기 버튼이 나란히 있어요.</span></label>
+      <label data-v="menu"><span class="t">하나로 모으기</span>
+        <span class="d">버튼 하나를 누르면 메뉴가 나와요.</span></label>
+    </div>
+
     <label class="field-label" for="set-symbols">수학 기호 바꾸기 (선택)</label>
     <textarea class="input" id="set-symbols" rows="3" maxlength="4000" spellcheck="false"
       placeholder="한 줄에 하나씩 적어요. 예: 고윳값=λ">${esc(s.symbol_map || '')}</textarea>
@@ -2429,9 +2457,14 @@ function openSettings() {
 
   let backend = s.backend || 'claude_code';
   let mode = s.model_mode === 'fixed' ? 'fixed' : 'auto';
+  let pinButtons = s.pin_buttons === 'menu' ? 'menu' : 'split';
   let clearKey = false;
   const seg = m.querySelector('#set-backend');
   const modeSeg = m.querySelector('#set-mode');
+  const pinSeg = m.querySelector('#set-pin-buttons');
+  const paintPinSeg = () => pinSeg.querySelectorAll('label').forEach((l) => l.classList.toggle('on', l.dataset.v === pinButtons));
+  pinSeg.querySelectorAll('label').forEach((l) => { l.onclick = (e) => { e.preventDefault(); pinButtons = l.dataset.v; paintPinSeg(); }; });
+  paintPinSeg();
   const paint = () => {
     seg.querySelectorAll('label').forEach((l) => l.classList.toggle('on', l.dataset.v === backend));
     m.querySelector('#set-cc').classList.toggle('hidden', backend !== 'claude_code');
@@ -2474,6 +2507,7 @@ function openSettings() {
       local_url: m.querySelector('#set-local-url').value.trim(),
       local_model: m.querySelector('#set-local-model').value.trim(),
       custom_instructions: m.querySelector('#set-custom').value,
+      pin_buttons: pinButtons,
       symbol_map: m.querySelector('#set-symbols').value,
       model_mode: mode,
       summary_tier: m.querySelector('#set-summary-tier').value,
@@ -2494,6 +2528,7 @@ function openSettings() {
     if (libChanged && S.view === 'library') { S.docs = []; loadLibrary(); }
     // 모델 선택을 바꾸면 단계 칩과 [더 깊게] 버튼이 보이는지도 바뀌어요
     if (S.view === 'reader') {
+      applyReaderPrefs();
       renderPanel();
       if (S.draft) paintTierChips($('#cmp-tiers'), S.cmpTier, (t) => { S.cmpTier = t; });
     }

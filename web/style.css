@@ -695,3 +695,6 @@ select.input { padding-right: 8px; }
 .symbol-list summary { cursor: pointer; color: var(--accent); width: fit-content; }
 .symbol-list div { display: flex; flex-wrap: wrap; gap: 5px 14px; margin-top: 8px; }
 .symbol-list b { color: var(--ink); }
+
+.pin-tools { display: flex; align-items: center; gap: 2px; padding-right: 6px; margin-right: 4px; border-right: 1px solid var(--line-2); }
+#rd-pin-m.on { background: var(--memo-weak); color: var(--memo-ink); }

@@ -60,6 +60,7 @@ DEFAULTS: dict = {
     "panel_hidden": False,
     "pins_hidden": False,  # 공부할 때 페이지 위의 핀 숨기기
     "pin_mode": "question",  # 페이지를 클릭하면: "question"(질문 핀) | "memo"(메모 핀)
+    "pin_buttons": "split",  # 위쪽 핀 버튼: "split"(질문, 메모, 숨기기를 따로) | "menu"(버튼 하나와 메뉴)
     "symbol_map": "",  # 내가 추가한 수학 기호 (한 줄에 "낱말=기호" 하나)
     # 기기 간 동기화 (설정은 기기마다 따로예요. 동기화하지 않아요)
     "sync_role": "off",  # "off" | "host"(기준 컴퓨터) | "client"(기준 컴퓨터와 맞추기)
@@ -141,6 +142,8 @@ def _validate(data: dict) -> dict:
         out["summary_tier"] = "normal"
     if out["pin_mode"] not in ("question", "memo"):
         out["pin_mode"] = "question"
+    if out["pin_buttons"] not in ("split", "menu"):
+        out["pin_buttons"] = "split"
     out["symbol_map"] = _clean_symbol_map(out["symbol_map"])
     if out["sync_role"] not in ("off", "host", "client"):
         out["sync_role"] = "off"
