@@ -342,3 +342,14 @@ CREATE INDEX IF NOT EXISTS idx_notes_doc ON notes(doc_id);
 4. **git:** git 저장소라면 기능별로 커밋하세요.
    - `feat: 과목 폴더와 PDF 추가`
    - `feat: 질문 요약 노트`
+
+---
+
+## 0.5.0에서 추가한 기능 (구현 기록)
+
+- **메모 핀:** `pins.kind`(`question` | `memo`), `pins.memo`. DB 스키마 4. API는 `POST /api/memos`, `POST /api/pins/<id>/memo`.
+- **핀 버튼 메뉴와 `M` 키:** 설정 `pin_mode`.
+- **수학 기호 변환:** 사전과 `convertSymbolAt()`은 `web/symbols.js`, 키 처리는 `app.js`의 `attachSymbolConvert()`. 내 사전은 설정 `symbol_map`.
+- **요약 노트:** 메모를 함께 반영하고 `notes.memo_count`에 개수를 남겨요.
+- **동기화:** 메모는 더 나중에 고친 쪽을 따라요. 0.4.x 기기가 보낸 데이터는 메모를 지우지 못하고, 0.4.x에서 올라온 기기는 첫 동기화에서 메모를 다시 받아요.
+- **아직 안 한 것 (선택):** KaTeX 수식 미리보기, [이 메모 확인받기] 버튼, `memo_in_context`, 목록의 질문/메모 탭.
