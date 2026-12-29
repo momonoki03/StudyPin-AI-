@@ -55,7 +55,7 @@ function buildSymbolMap(userText) {
   return Object.assign(Object.create(null), DEFAULT_SYMBOLS, parseSymbolMap(userText));
 }
 
-/* [직접 짜기] 커서 바로 앞의 낱말을 기호로 바꿔요.
+/* 커서 바로 앞의 낱말을 기호로 바꿔요.
 
    text   : 칸 전체 글
    cursor : 커서 위치 (selectionStart). text.slice(0, cursor) 가 커서 앞의 글이에요
@@ -78,10 +78,29 @@ function buildSymbolMap(userText) {
    - 커서 뒤의 글은 그대로 둬요
    - 대소문자는 구분하지 않아요 (SQRT 도 √)
 
-   다 짰으면 tests/symbols_test.mjs 로 확인해요 (실행 방법은 그 파일 맨 위에 있어요). */
+   고친 뒤에는 tests/symbols_test.mjs 로 확인해요 (실행 방법은 그 파일 맨 위에 있어요). */
 function convertSymbolAt(text, cursor, map) {
-  // TODO: 여기를 직접 짜 보세요
-  return null;
+  // 1. 커서에서 왼쪽으로 가며 낱말이 시작하는 곳을 찾아요 (공백이나 글의 시작에서 멈춰요)
+  let start = cursor;
+  while (start > 0 && !/\s/.test(text[start - 1])) start -= 1;
+
+  // 2. 낱말 전체부터 앞 글자를 하나씩 떼며 사전에서 찾아요. 긴 것부터 보니까 처음 찾은 게 가장 긴 거예요
+  for (let from = start; from < cursor; from += 1) {
+    const word = text.slice(from, cursor);
+    const key = word.toLowerCase();
+    if (Object.hasOwn(map, key)) {
+      const symbol = map[key];
+      return {
+        text: text.slice(0, from) + symbol + text.slice(cursor),
+        cursor: from + symbol.length,
+        from,
+        to: cursor,
+        word,
+        symbol,
+      };
+    }
+  }
+  return null; // 사전에 없어요
 }
 
 if (typeof module !== 'undefined') {
