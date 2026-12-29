@@ -361,5 +361,46 @@ class RoutingFlowTest(unittest.TestCase):
         self.assertEqual(db.one("SELECT kind FROM messages WHERE uid=?", (deeper,))["kind"], "deeper")
 
 
+class SummaryMemoTest(unittest.TestCase):
+    """요약 노트 자료에 메모가 들어가고, 길면 답변 → 메모 → 오래된 핀 순서로 줄어요."""
+
+    @classmethod
+    def setUpClass(cls):
+        db.init(_TMP / "summary.db")
+
+    @classmethod
+    def tearDownClass(cls):
+        db.close()
+
+    def fill(self, doc, answers, memos, answer_len, memo_len):
+        db.upsert_document(doc, None, doc, 9)
+        for i in range(answers):
+            pin = db.create_pin(doc, i % 9, .5, .5, "q")
+            db.add_message(pin["id"], "user", f"질문{i}")
+            db.add_message(pin["id"], "assistant", "답" * answer_len)
+        for i in range(memos):
+            db.create_memo_pin(doc, 2, .5, .5, "메" * memo_len)
+
+    def test_memo_included(self):
+        self.fill("aa01", 1, 2, 10, 700)
+        text, pins, questions, memos = ai.build_summary_input("aa01")
+        self.assertEqual((pins, questions, memos), (1, 1, 2))
+        self.assertIn("메모 2개", text)
+        self.assertEqual(text.count("## 메모 · 3쪽"), 2)
+        self.assertIn("메" * 600 + "…", text)
+        self.assertNotIn("메" * 601, text)
+
+    def test_trim_order(self):
+        self.fill("aa02", 60, 20, 2000, 700)  # 답변만 줄이면 들어가요
+        text = ai.build_summary_input("aa02")[0]
+        self.assertLessEqual(len(text), ai.SUMMARY_MAX_CHARS)
+        self.assertIn("메" * 600, text)
+        self.fill("aa03", 60, 80, 2000, 700)  # 메모도 줄여야 해요
+        text = ai.build_summary_input("aa03")[0]
+        self.assertLessEqual(len(text), ai.SUMMARY_MAX_CHARS)
+        self.assertNotIn("메" * 600, text)
+        self.assertNotIn("(답변 생략)", text)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

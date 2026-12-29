@@ -98,7 +98,7 @@ class Instance:
 
     def snapshot(self) -> dict:
         return {
-            "pins": sorted((r["uid"], r["status"], r["deleted"], r["title"], r["page"])
+            "pins": sorted((r["uid"], r["status"], r["deleted"], r["title"], r["page"], r["kind"], r["memo"])
                            for r in self.rows("SELECT * FROM pins")),
             "messages": sorted((r["uid"], r["pin_uid"], r["role"], r["content"])
                                for r in self.rows("SELECT * FROM messages")),
@@ -374,6 +374,118 @@ class SyncTest(unittest.TestCase):
                 self.fail(path)
             except urllib.error.HTTPError as e:
                 self.assertEqual(e.code, 401, path)
+
+    # ---- 메모 핀 (0.5.0)
+    def new_memo(self, inst: Instance, memo: str, page: int = 1) -> str:
+        r = inst.post("/api/memos", {"doc_id": self.doc_id, "page": page, "x": 0.3, "y": 0.4, "memo": memo})
+        return inst.pin_uid(r["pin"]["id"])
+
+    def set_memo(self, inst: Instance, uid: str, memo: str):
+        return inst.post(f"/api/pins/{inst.pin_id(uid)}/memo", {"memo": memo})["pin"]
+
+    def memo_row(self, inst: Instance, uid: str) -> tuple:
+        r = inst.rows("SELECT kind, memo, title FROM pins WHERE uid=?", (uid,))[0]
+        return r["kind"], r["memo"], r["title"]
+
+    def push_to_host(self, pin: dict):
+        """다른 기기가 보낸 것처럼 핀 하나를 기준 컴퓨터에 보내요."""
+        dev = "ab" * 16
+        body = json.dumps({"from": dev, "from_name": "옛 기기", "since": 10 ** 9,
+                           "changes": {"rev": 1, "pins": [pin]}}).encode("utf-8")
+        status, out, *_ = self.signed("POST", "/sync/exchange", body, dev=dev)
+        self.assertEqual(status, 200, out)
+
+    def test_11_memo_pin_created(self):
+        uid = self.new_memo(self.client, "라플라스 변환\n둘째 줄")
+        self.sync()
+        for inst in (self.host, self.client):
+            self.assertEqual(self.memo_row(inst, uid), ("memo", "라플라스 변환\n둘째 줄", "라플라스 변환"))
+        self.assert_same()
+
+    def test_12_memo_later_edit_wins(self):
+        uid = self.new_memo(self.host, "처음")
+        self.sync()
+        self.set_memo(self.host, uid, "기준에서 고침")
+        time.sleep(0.05)
+        self.set_memo(self.client, uid, "그램에서 나중에 고침")
+        self.sync()
+        for inst in (self.host, self.client):
+            self.assertEqual(self.memo_row(inst, uid)[1], "그램에서 나중에 고침")
+        self.set_memo(self.client, uid, "그램에서 먼저")
+        time.sleep(0.05)
+        self.set_memo(self.host, uid, "기준에서 나중에")
+        self.sync()
+        for inst in (self.host, self.client):
+            self.assertEqual(self.memo_row(inst, uid)[1], "기준에서 나중에")
+        self.assert_same()
+
+    def test_13_old_device_does_not_erase_memo(self):
+        uid = self.new_memo(self.host, "지워지면 안 되는 메모")
+        old = {"uid": uid, "doc_id": self.doc_id, "page": 1, "x": 0.3, "y": 0.4, "status": "resolved",
+               "title": "지워지면 안 되는 메모", "deleted": 0, "created_at": 1, "updated_at": time.time() + 1,
+               "origin": "ab" * 16, "flag": 0, "deep_sticky": 0}
+        self.push_to_host(old)  # 0.4.x: kind, memo 가 없어요
+        self.assertEqual(self.memo_row(self.host, uid)[:2], ("memo", "지워지면 안 되는 메모"))
+        # 0.4.x 에서 막 올라온 기기: 메모 핀을 빈 질문 핀으로 알고 있어요
+        self.push_to_host(dict(old, kind="question", memo="", updated_at=time.time() + 2))
+        self.assertEqual(self.memo_row(self.host, uid)[:2], ("memo", "지워지면 안 되는 메모"))
+        self.sync()
+        self.assert_same()
+
+    def test_14_memo_delete_stays_deleted(self):
+        uid = self.new_memo(self.client, "지울 메모")
+        self.sync()
+        self.client.post(f"/api/pins/{self.client.pin_id(uid)}/delete")
+        time.sleep(0.05)
+        self.set_memo(self.host, uid, "삭제보다 나중에 고쳐도")
+        self.sync()
+        self.sync()
+        for inst in (self.host, self.client):
+            pins = inst.get(f"/api/doc?id={self.doc_id}&pins_only=1")["pins"]
+            self.assertNotIn(inst.pin_id(uid), [p["id"] for p in pins])
+        self.assert_same()
+
+    def test_15_device_upgraded_from_v04_gets_memo_back(self):
+        """그램이 0.4.x 일 때 받은 메모 핀은, 0.5.0 으로 올린 뒤 첫 동기화에서 메모로 돌아와요."""
+        uid = self.new_memo(self.host, "그램이 옛 버전일 때 쓴 메모")
+        self.sync()
+        self.client.stop()
+        con = sqlite3.connect(str(self.client.db_path))
+        for table, col in (("pins", "kind"), ("pins", "memo"), ("notes", "memo_count")):
+            con.execute(f"ALTER TABLE {table} DROP COLUMN {col}")
+        con.execute("UPDATE meta SET value='3' WHERE key='schema_version'")
+        con.commit()
+        con.close()
+        type(self).client = Instance(self.client.data)
+        self.assertTrue((self.client.data / "studypin.pre-v4.db").exists())
+        self.assertEqual(self.memo_row(self.client, uid)[0], "question")
+        self.sync()
+        self.assertEqual(self.memo_row(self.client, uid)[:2], ("memo", "그램이 옛 버전일 때 쓴 메모"))
+        self.assert_same()
+
+    def test_16_memo_api_rules(self):
+        inst = self.host
+        good = {"doc_id": self.doc_id, "page": 1, "x": 0.5, "y": 0.5, "memo": "  첫 줄  \n둘  "}
+        pin = inst.post("/api/memos", good)["pin"]
+        self.assertEqual((pin["kind"], pin["memo"], pin["title"]), ("memo", "첫 줄  \n둘", "첫 줄"))
+        for change, code in (({"memo": "  "}, 400), ({"memo": 3}, 400), ({"memo": "가" * 20001}, 400),
+                             ({"page": 10}, 400), ({"page": -1}, 400), ({"doc_id": "0" * 24}, 404)):
+            self.assertEqual(inst.api("/api/memos", dict(good, **change), ok_only=False)[0], code, change.keys())
+        for name in ("ask", "deeper", "retry", "status", "flag"):
+            status, out = inst.api(f"/api/pins/{pin['id']}/{name}", {"question": "q", "status": "resolved"}, ok_only=False)
+            self.assertEqual((status, out["error"]), (400, "메모 핀에는 질문할 수 없어요."))
+        r = inst.post(f"/api/pins/{pin['id']}/memo", {"memo": ""})["pin"]
+        self.assertEqual((r["memo"], r["title"]), ("", "메모"))
+        q = inst.pin_id(self.new_pin(inst, "질문"))
+        status, out = inst.api(f"/api/pins/{q}/memo", {"memo": "x"}, ok_only=False)
+        self.assertEqual((status, out["error"]), (400, "질문 핀에는 메모를 쓸 수 없어요."))
+        # 서재 카드의 숫자는 질문 핀만 세요
+        card = next(d for d in inst.get("/api/library")["docs"] if d["id"] == self.doc_id)
+        n = inst.rows("SELECT COUNT(*) AS n FROM pins WHERE doc_id=? AND deleted=0 AND kind='question'", (self.doc_id,))
+        self.assertEqual(card["pins"], n[0]["n"])
+        # 설정: 내 기호 사전은 '=' 없는 줄을 빼고, 모르는 핀 모드는 질문으로
+        s = inst.post("/api/settings", {"symbol_map": "고윳값 = λ\n그냥 글\n=x\n같음==", "pin_mode": "이상함"})["settings"]
+        self.assertEqual((s["symbol_map"], s["pin_mode"]), ("고윳값=λ\n같음==", "question"))
 
     def test_99_digit_key_and_lockout(self):
         k = sync.generate_key()
